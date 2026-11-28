@@ -174,14 +174,14 @@ fi
 # running Lantern keeps working on its old inode until someone restarts it.
 if [ "$MODE" = "handoff" ]; then
     say running wait "Waiting for Lantern to quit"
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
-        pgrep -f 'lantern-gui' >/dev/null 2>&1 || break
+    for _ in 1 2 3 4 5; do
+        pgrep -f 'lantern-gui' >/dev/null 2>&1 || pgrep -f 'lantern-gtk' >/dev/null 2>&1 || break
         sleep 1
     done
     pkill -f 'lantern-gui' >/dev/null 2>&1 || true
     pkill -f 'lantern-gtk' >/dev/null 2>&1 || true
     CLOSED=1
-    sleep 1
+    sleep 0.5
 fi
 
 # 4. Fast-forward and build -------------------------------------------------

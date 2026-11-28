@@ -203,8 +203,12 @@ impl Beacon {
             return Err(BeaconError::BadLength);
         }
 
-        let value: Value = ciborium::de::from_reader(&datagram[10..])
+        let mut cursor = std::io::Cursor::new(&datagram[10..]);
+        let value: Value = ciborium::de::from_reader(&mut cursor)
             .map_err(|e| BeaconError::Cbor(e.to_string()))?;
+        if cursor.position() as usize != len {
+            return Err(BeaconError::BadPayload);
+        }
         let entries = match value {
             Value::Map(m) => m,
             _ => return Err(BeaconError::BadPayload),
@@ -217,6 +221,9 @@ impl Beacon {
                     .map_err(|_| BeaconError::BadPayload)?,
                 _ => return Err(BeaconError::BadPayload),
             };
+            if fields.iter().any(|(existing, _)| *existing == key) {
+                return Err(BeaconError::BadPayload);
+            }
             fields.push((key, v));
         }
 
@@ -267,15 +274,19 @@ impl Beacon {
                 3 => DeviceClass::Handheld,
                 _ => DeviceClass::Desktop,
             },
-            port: take_uint(&mut fields, K_PORT)? as u16,
-            state: PresenceState::from_u8(take_uint_opt(&mut fields, K_STATE)?.unwrap_or(0) as u8)
+            port: u16::try_from(take_uint(&mut fields, K_PORT)?)
+                .map_err(|_| BeaconError::BadField(K_PORT))?,
+            state: take_uint_opt(&mut fields, K_STATE)?
+                .and_then(|v| u8::try_from(v).ok())
+                .and_then(PresenceState::from_u8)
                 .unwrap_or_default(),
             status: take_text_opt(&mut fields, K_STATUS)?.unwrap_or_default(),
             avatar: match take_bytes_opt(&mut fields, K_AVATAR)? {
                 Some(b) => Some(b.try_into().map_err(|_| BeaconError::BadField(K_AVATAR))?),
                 None => None,
             },
-            caps: take_uint_opt(&mut fields, K_CAPS)?.unwrap_or(0) as u32,
+            caps: u32::try_from(take_uint_opt(&mut fields, K_CAPS)?.unwrap_or(0))
+                .map_err(|_| BeaconError::BadField(K_CAPS))?,
             seq: take_uint(&mut fields, K_SEQ)?,
             boot: take_bytes(&mut fields, K_BOOT)?
                 .try_into()
@@ -451,5 +462,70 @@ mod tests {
         let mut near = vec![0x2A, b'W', b'S', b'P', 1, 1, 0, 0, 0, 5];
         near.extend_from_slice(&[0xFF; 5]);
         let _ = Beacon::decode(&near);
+    }
+
+    #[test]
+    fn trailing_cbor_bytes_and_duplicate_keys_rejected() {
+        let sk = SigningKey::generate(&mut OsRng);
+        let beacon = test_beacon(sk.verifying_key().to_bytes());
+        let mut bytes = beacon.encode(&sk).unwrap();
+        // Append an extra byte inside the declared payload length after the map.
+        bytes.push(0x00);
+        let new_len = (bytes.len() - 10) as u16;
+        bytes[8..10].copy_from_slice(&new_len.to_be_bytes());
+        assert!(matches!(Beacon::decode(&bytes), Err(BeaconError::BadPayload)));
+
+        // Duplicate key in a hand-crafted CBOR map must fail before verification.
+        let dup_payload = Value::Map(vec![
+            (Value::Integer(K_ID.into()), Value::Bytes(beacon.id.to_vec())),
+            (Value::Integer(K_ID.into()), Value::Bytes(beacon.id.to_vec())),
+        ]);
+        let raw = to_canonical_cbor(&dup_payload).unwrap();
+        let mut pkt = Vec::with_capacity(10 + raw.len());
+        pkt.extend_from_slice(&MAGIC);
+        pkt.push(VERSION);
+        pkt.push(BeaconType::Hello as u8);
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.extend_from_slice(&(raw.len() as u16).to_be_bytes());
+        pkt.extend_from_slice(&raw);
+        assert!(matches!(Beacon::decode(&pkt), Err(BeaconError::BadPayload)));
+    }
+
+    #[test]
+    fn overflow_port_rejected() {
+        let sk = SigningKey::generate(&mut OsRng);
+        let id = sk.verifying_key().to_bytes();
+        let entries = vec![
+            (Value::Integer(K_ID.into()), Value::Bytes(id.to_vec())),
+            (Value::Integer(K_NAME.into()), Value::Text("Mira".into())),
+            (Value::Integer(K_HOST.into()), Value::Text("mira-mbp".into())),
+            (Value::Integer(K_PORT.into()), Value::Integer(70_000u32.into())),
+            (Value::Integer(K_SEQ.into()), Value::Integer(1u32.into())),
+            (Value::Integer(K_BOOT.into()), Value::Bytes(vec![1; 8])),
+            (Value::Integer(K_TS.into()), Value::Integer(1u32.into())),
+        ];
+        let payload_bytes = to_canonical_cbor(&Value::Map(entries.clone())).unwrap();
+        let mut sig_input = Vec::with_capacity(BEACON_SIG_CONTEXT.len() + 4 + payload_bytes.len());
+        sig_input.extend_from_slice(BEACON_SIG_CONTEXT);
+        sig_input.push(VERSION);
+        sig_input.push(BeaconType::Hello as u8);
+        sig_input.extend_from_slice(&0u16.to_be_bytes());
+        sig_input.extend_from_slice(&payload_bytes);
+        let sig = sk.sign(&sig_input);
+
+        let mut signed_entries = entries;
+        signed_entries.push((
+            Value::Integer(K_SIG.into()),
+            Value::Bytes(sig.to_bytes().to_vec()),
+        ));
+        let full_payload = to_canonical_cbor(&Value::Map(signed_entries)).unwrap();
+        let mut pkt = Vec::with_capacity(10 + full_payload.len());
+        pkt.extend_from_slice(&MAGIC);
+        pkt.push(VERSION);
+        pkt.push(BeaconType::Hello as u8);
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.extend_from_slice(&(full_payload.len() as u16).to_be_bytes());
+        pkt.extend_from_slice(&full_payload);
+        assert!(matches!(Beacon::decode(&pkt), Err(BeaconError::BadField(K_PORT))));
     }
 }

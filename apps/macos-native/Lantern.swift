@@ -290,6 +290,7 @@ struct ChatItem: Identifiable, Equatable {
     var delivered: Bool
     /// mid of the message this one answers.
     var replyTo: String?
+    var opened: Bool = false
 }
 
 /// What a reply quotes: resolved at render time from the timeline, so a
@@ -299,6 +300,12 @@ struct ChatItem: Identifiable, Equatable {
 struct QuotedMessage: Equatable {
     var author: String
     var excerpt: String
+    var outgoing: Bool
+}
+
+struct ChatPreview: Equatable {
+    var text: String
+    var ts: UInt64
     var outgoing: Bool
 }
 
@@ -315,6 +322,9 @@ final class Model: ObservableObject {
             if let s = selected {
                 unread[s] = 0
                 updateBadge()
+                // Instant switch from per-peer cache avoids flashing the empty
+                // state while the background history fetch completes.
+                items = historyCache[s] ?? []
                 Task {
                     await self.loadHistory(s)
                     // Badges are seeded from the engine's store at launch,
@@ -322,10 +332,20 @@ final class Model: ObservableObject {
                     // or the count comes back next time Lantern opens.
                     _ = await self.postJSON("/api/mark-read/\(s)", [:])
                 }
+            } else {
+                items = []
             }
         }
     }
-    @Published var items: [ChatItem] = []
+    @Published var items: [ChatItem] = [] {
+        didSet {
+            itemsById = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
+        }
+    }
+    private(set) var itemsById: [String: ChatItem] = [:]
+    @Published var lastPreviews: [String: ChatPreview] = [:]
+    private var historyCache: [String: [ChatItem]] = [:]
+    private var earlyReceipts: [String: String] = [:]
     @Published var unread: [String: Int] = [:]
     @Published var banner: String?
     @Published var draft: String = ""
@@ -383,6 +403,16 @@ final class Model: ObservableObject {
     private var ws: URLSessionWebSocketTask?
     private var fileMeta: [String: (name: String, size: UInt64)] = [:]
     private var searchTask: Task<Void, Never>?
+
+    var matchingPeers: [Peer] {
+        let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return [] }
+        return peers.filter {
+            $0.name.lowercased().contains(q)
+                || $0.host.lowercased().contains(q)
+                || ($0.group?.lowercased().contains(q) ?? false)
+        }
+    }
 
     var currentPeer: Peer? { peers.first { $0.id == selected } }
 
@@ -497,12 +527,14 @@ final class Model: ObservableObject {
     func refreshPeers() async {
         if let list: [Peer] = await getJSON("/api/peers") {
             // Online first, then alphabetical — the people you can actually
-            // reach right now belong at the top.
-            peers = list.sorted {
+            // reach right now belong at the top. Only assign when changed so
+            // periodic polls never trigger needless sidebar redraws.
+            let sorted = list.sorted {
                 $0.online == $1.online
                     ? $0.name.lowercased() < $1.name.lowercased()
                     : $0.online
             }
+            if sorted != peers { peers = sorted }
         }
     }
 
@@ -556,17 +588,42 @@ final class Model: ObservableObject {
     }
 
     func loadHistory(_ peerID: String) async {
-        items = []
-        if let hist: [HistoryMessage] = await getJSON("/api/history/\(peerID)") {
-            items = hist.map {
-                ChatItem(
-                    id: $0.mid, outgoing: $0.outgoing, ts: $0.ts,
-                    kind: ($0.sealed ?? false) && !$0.outgoing
-                        ? .sealed : .text($0.text),
-                    delivered: $0.state >= 1,
-                    replyTo: $0.reply_to)
-            }
+        guard let hist: [HistoryMessage] = await getJSON("/api/history/\(peerID)") else { return }
+        let mapped = hist.map {
+            ChatItem(
+                id: $0.mid, outgoing: $0.outgoing, ts: $0.ts,
+                kind: ($0.sealed ?? false) && !$0.outgoing
+                    ? .sealed : .text($0.text),
+                delivered: $0.state >= 1,
+                replyTo: $0.reply_to,
+                opened: $0.state >= 2)
         }
+        historyCache[peerID] = mapped
+        if let last = mapped.last {
+            let previewText: String
+            switch last.kind {
+            case .text(let t): previewText = t
+            case .sealed: previewText = "🔒 Sealed message"
+            case .file(let name, _, _, _, _, _): previewText = "📎 \(name)"
+            }
+            lastPreviews[peerID] = ChatPreview(text: previewText, ts: last.ts, outgoing: last.outgoing)
+        } else {
+            lastPreviews.removeValue(forKey: peerID)
+        }
+        guard selected == peerID else { return }
+        // Preserve in-flight transfer cards for the active conversation since
+        // transfers aren't rows in the SQLite message table.
+        let fileCards = items.filter {
+            if case .file = $0.kind { return true }
+            return false
+        }
+        let merged: [ChatItem]
+        if fileCards.isEmpty {
+            merged = mapped
+        } else {
+            merged = (mapped + fileCards).sorted { $0.ts < $1.ts }
+        }
+        if items != merged { items = merged }
     }
 
     // -- actions ----------------------------------------------------------
@@ -591,35 +648,54 @@ final class Model: ObservableObject {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, let peer = selected else { return }
         let target = currentPeer
-        // Known-offline peers fail here rather than after a ~25 s QUIC
-        // timeout. Same outcome, said straight away, and what they typed
-        // stays in the box.
-        if let target, !target.online {
-            flash(explain(nil, peer: target))
-            return
-        }
+        // Note: text messages queue durably in the store even when a peer is
+        // offline and flush automatically when their next beacon arrives.
         let answering = replyingTo?.id
         let sealNow = seal
+        let now = nowMS()
+        let tempID = "local-\(UUID().uuidString)"
         seal = false
         draft = ""
         replyingTo = nil
+        // Append optimistically at 0ms for WhatsApp-like responsiveness, then
+        // reconcile the real message id as soon as the local engine responds.
+        let optimistic = ChatItem(
+            id: tempID, outgoing: true, ts: now,
+            kind: .text(text), delivered: false,
+            replyTo: answering)
+        items.append(optimistic)
+        lastPreviews[peer] = ChatPreview(text: sealNow ? "🔒 \(text)" : text, ts: now, outgoing: true)
+        historyCache[peer, default: []].append(optimistic)
         Task {
             var body: [String: Any] = ["peer": peer, "text": text]
             if let answering { body["reply_to"] = answering }
             if sealNow { body["sealed"] = true }
             let r = await postJSON("/api/msg", body)
             if let mid = r?["mid"] as? String {
-                items.append(ChatItem(
-                    id: mid, outgoing: true, ts: nowMS(),
-                    kind: .text(text), delivered: false,
-                    replyTo: answering))
+                let early = earlyReceipts.removeValue(forKey: mid)
+                let delivered = early == "delivered" || early == "opened"
+                let opened = early == "opened"
+                if let i = items.firstIndex(where: { $0.id == tempID }) {
+                    items[i].id = mid
+                    if delivered { items[i].delivered = true }
+                    if opened { items[i].opened = true }
+                }
+                if var cached = historyCache[peer],
+                   let i = cached.firstIndex(where: { $0.id == tempID }) {
+                    cached[i].id = mid
+                    if delivered { cached[i].delivered = true }
+                    if opened { cached[i].opened = true }
+                    historyCache[peer] = cached
+                }
             } else {
+                items.removeAll { $0.id == tempID }
+                historyCache[peer]?.removeAll { $0.id == tempID }
                 flash(explain(r?["error"] as? String, peer: target))
                 // Don't silently swallow what they typed, or which message
                 // they were answering.
                 draft = text
                 if let answering {
-                    replyingTo = items.first { $0.id == answering }
+                    replyingTo = itemsById[answering]
                 }
             }
         }
@@ -726,6 +802,7 @@ final class Model: ObservableObject {
             // The engine reports deleted:false for a message it never had
             // (an unsent one, say). Either way it should leave the timeline.
             items.removeAll { $0.id == item.id }
+            if let selected { historyCache[selected]?.removeAll { $0.id == item.id } }
         }
     }
 
@@ -737,6 +814,8 @@ final class Model: ObservableObject {
                 flash("Couldn't clear the conversation — the engine didn't answer.")
                 return
             }
+            historyCache[peerID] = []
+            lastPreviews.removeValue(forKey: peerID)
             if selected == peerID { items = [] }
             unread[peerID] = 0
             updateBadge()
@@ -805,8 +884,8 @@ final class Model: ObservableObject {
                 return
             }
             updateHandedOff = true
-            // Long enough to read the sheet, short enough not to feel stuck.
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            // Long enough to read the sheet, short enough not to stall handoff.
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
             NSApp.terminate(nil)
         }
     }
@@ -937,11 +1016,19 @@ final class Model: ObservableObject {
             let who = (ev["peer_name"] as? String)
                 ?? peers.first { $0.id == peer }?.name ?? "Someone"
             let sealed = ev["sealed"] as? Bool ?? false
+            let incoming = ChatItem(
+                id: mid, outgoing: false, ts: ts,
+                kind: sealed ? .sealed : .text(text), delivered: true,
+                replyTo: ev["reply_to"] as? String)
+            lastPreviews[peer] = ChatPreview(
+                text: sealed ? "🔒 Sealed message" : text,
+                ts: ts,
+                outgoing: false)
+            if historyCache[peer] != nil {
+                historyCache[peer]?.append(incoming)
+            }
             if peer == selected {
-                items.append(ChatItem(
-                    id: mid, outgoing: false, ts: ts,
-                    kind: sealed ? .sealed : .text(text), delivered: true,
-                    replyTo: ev["reply_to"] as? String))
+                items.append(incoming)
                 // On screen is read — in the store too, or it reappears as
                 // unread at the next launch.
                 Task { _ = await postJSON("/api/mark-read/\(peer)", [:]) }
@@ -956,10 +1043,34 @@ final class Model: ObservableObject {
             Notifier.notify(
                 title: who, body: sealed ? "sent a sealed message" : text)
 
-        case "delivered", "opened":
-            if let mid = ev["mid"] as? String,
-               let i = items.firstIndex(where: { $0.id == mid }) {
-                items[i].delivered = true
+        case "delivered":
+            if let mid = ev["mid"] as? String {
+                if let i = items.firstIndex(where: { $0.id == mid }) {
+                    items[i].delivered = true
+                } else {
+                    earlyReceipts[mid] = earlyReceipts[mid] ?? "delivered"
+                }
+                if let selected, var cached = historyCache[selected],
+                   let i = cached.firstIndex(where: { $0.id == mid }) {
+                    cached[i].delivered = true
+                    historyCache[selected] = cached
+                }
+            }
+
+        case "opened":
+            if let mid = ev["mid"] as? String {
+                if let i = items.firstIndex(where: { $0.id == mid }) {
+                    items[i].delivered = true
+                    items[i].opened = true
+                } else {
+                    earlyReceipts[mid] = "opened"
+                }
+                if let selected, var cached = historyCache[selected],
+                   let i = cached.firstIndex(where: { $0.id == mid }) {
+                    cached[i].delivered = true
+                    cached[i].opened = true
+                    historyCache[selected] = cached
+                }
             }
 
         case "file-offer-pending":
@@ -1160,22 +1271,51 @@ func dateOf(_ ts: UInt64) -> Date {
     Date(timeIntervalSince1970: Double(ts) / 1000)
 }
 
+private final class DateFormats: @unchecked Sendable {
+    static let shared = DateFormats()
+    private let lock = NSLock()
+    private let cal = Calendar.current
+    private let timeFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.timeStyle = .short
+        return f
+    }()
+    private let monthDayFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.setLocalizedDateFormatFromTemplate("dMMMM")
+        return f
+    }()
+    private let fullDayFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.setLocalizedDateFormatFromTemplate("dMMMMyyyy")
+        return f
+    }()
+
+    func time(_ ts: UInt64) -> String {
+        let d = dateOf(ts)
+        lock.lock()
+        defer { lock.unlock() }
+        return timeFmt.string(from: d)
+    }
+
+    func day(_ ts: UInt64) -> String {
+        let d = dateOf(ts)
+        lock.lock()
+        defer { lock.unlock() }
+        if cal.isDateInToday(d) { return "Today" }
+        if cal.isDateInYesterday(d) { return "Yesterday" }
+        let sameYear = cal.isDate(d, equalTo: Date(), toGranularity: .year)
+        return (sameYear ? monthDayFmt : fullDayFmt).string(from: d)
+    }
+}
+
 func fmtTime(_ ts: UInt64) -> String {
-    let f = DateFormatter()
-    f.timeStyle = .short
-    return f.string(from: dateOf(ts))
+    DateFormats.shared.time(ts)
 }
 
 /// "Today" / "Yesterday" / "12 August" — a date you'd say out loud.
 func fmtDay(_ ts: UInt64) -> String {
-    let d = dateOf(ts)
-    let cal = Calendar.current
-    if cal.isDateInToday(d) { return "Today" }
-    if cal.isDateInYesterday(d) { return "Yesterday" }
-    let f = DateFormatter()
-    f.setLocalizedDateFormatFromTemplate(
-        cal.isDate(d, equalTo: Date(), toGranularity: .year) ? "dMMMM" : "dMMMMyyyy")
-    return f.string(from: d)
+    DateFormats.shared.day(ts)
 }
 
 func avatarColor(_ id: String) -> Color {
@@ -1251,8 +1391,17 @@ struct AvatarView: View {
 struct SidebarRow: View {
     let peer: Peer
     let unread: Int
+    var preview: ChatPreview? = nil
     /// A file is being dragged over this row: dropping sends it to them.
     var dropTargeted = false
+
+    private var subtitleLine: String {
+        if !peer.online { return peer.lastSeenText }
+        if let preview {
+            return preview.outgoing ? "You: \(preview.text)" : preview.text
+        }
+        return peer.subtitle
+    }
 
     var body: some View {
         HStack(spacing: 11) {
@@ -1273,20 +1422,28 @@ struct SidebarRow: View {
                             .foregroundColor(.green)
                             .help("Identity verified by safety words")
                     }
+                    Spacer(minLength: 4)
+                    if let preview {
+                        Text(fmtTime(preview.ts))
+                            .font(.system(size: 10.5))
+                            .foregroundColor(unread > 0 ? .accentColor : .secondary)
+                    }
                 }
-                Text(peer.subtitle)
-                    .font(.system(size: 12))
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-            }
-            Spacer()
-            if unread > 0 {
-                Text(String(unread))
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(Color.accentColor))
+                HStack(spacing: 6) {
+                    Text(subtitleLine)
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if unread > 0 {
+                        Text(String(unread))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Color.accentColor))
+                    }
+                }
             }
         }
         .padding(.vertical, 4)
@@ -1543,9 +1700,9 @@ struct MessageRow: View {
                         .foregroundColor(item.outgoing ? .white : .primary)
                         .textSelection(.enabled)
                         .padding(.horizontal, 11)
-                        .padding(.vertical, 7)
+                        .padding(.vertical, 6)
                         .background(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
                                 .fill(bubbleColor))
                         .frame(maxWidth: maxBubble,
                                alignment: item.outgoing ? .trailing : .leading)
@@ -1566,10 +1723,18 @@ struct MessageRow: View {
                 }
 
                 if endsRun {
-                    Text(metaLine)
-                        .font(.system(size: 10.5))
-                        .foregroundColor(.secondary)
-                        .padding(.horizontal, 4)
+                    HStack(spacing: 3) {
+                        Text(fmtTime(item.ts))
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.secondary)
+                        if item.outgoing, case .text = item.kind {
+                            Text(item.delivered ? "✓✓" : "✓")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(item.opened ? .accentColor : .secondary)
+                                .help(item.opened ? "Opened" : item.delivered ? "Delivered" : "Sending")
+                        }
+                    }
+                    .padding(.horizontal, 4)
                 }
             }
             .contextMenu {
@@ -1598,14 +1763,6 @@ struct MessageRow: View {
         }
         .padding(.top, showsHeader ? 8 : 2)
         .onHover { hovering = $0 }
-    }
-
-    /// "9:53 pm · Delivered" — the state spelled out, not a tick to decode.
-    private var metaLine: String {
-        let time = fmtTime(item.ts)
-        guard item.outgoing else { return time }
-        if case .file = item.kind { return time }
-        return item.delivered ? "\(time) · Delivered" : "\(time) · Sending…"
     }
 }
 
@@ -2368,7 +2525,7 @@ struct ConversationView: View {
     /// message rather than quoting a blank.
     private func quoted(for item: ChatItem, peerName: String) -> QuotedMessage? {
         guard let rid = item.replyTo,
-              let original = model.items.first(where: { $0.id == rid })
+              let original = model.itemsById[rid]
         else { return nil }
         let excerpt: String
         switch original.kind {
@@ -2404,17 +2561,17 @@ struct ConversationView: View {
         unseenBelow = 0
         DispatchQueue.main.async {
             if animated {
-                withAnimation(.easeOut(duration: 0.2)) {
+                withAnimation(.easeOut(duration: 0.16)) {
                     proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                    scroller.scrollToEnd()
                 }
             } else {
                 proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                scroller.scrollToEnd()
                 DispatchQueue.main.async { scroller.scrollToEnd() }
             }
-        }
-        // After any slide has finished.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-            scroller.scrollToEnd()
         }
     }
 
@@ -2484,7 +2641,7 @@ struct ConversationView: View {
 
     /// How many of the newest messages are built eagerly, below the lazily
     /// built history. See the comment where the two stacks meet.
-    private static let eagerTail = 50
+    private static let eagerTail = 30
 
     /// One message as the timeline shows it, with the day separator above
     /// it when it starts a new day. `idx` is its place in `model.items`.
@@ -2639,6 +2796,7 @@ struct ConversationView: View {
                       }
                     }
                     .onChange(of: model.items) { _ in itemsChanged(proxy) }
+                    .background(Color(NSColor.textBackgroundColor).opacity(0.45))
                     // The composer growing, or the reply strip appearing,
                     // takes height from this view; the watcher sees the
                     // visible area shrink and keeps the end in view.
@@ -2983,6 +3141,7 @@ struct ContentView: View {
 
     private func row(_ peer: Peer) -> some View {
         SidebarRow(peer: peer, unread: model.unread[peer.id] ?? 0,
+                   preview: model.lastPreviews[peer.id],
                    dropTargeted: rowDropTarget == peer.id)
             .tag(peer.id)
             .onDrop(of: [UTType.fileURL], isTargeted: Binding(
@@ -3005,22 +3164,44 @@ struct ContentView: View {
     }
 
     @ViewBuilder private var searchResults: some View {
-        if model.searchHits.isEmpty {
-            Text("No messages match “\(model.search)”.")
+        let contacts = model.matchingPeers
+        if contacts.isEmpty && model.searchHits.isEmpty {
+            Text("No chats or messages match “\(model.search)”.")
                 .font(.system(size: 11.5))
                 .foregroundColor(.secondary)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
             Spacer(minLength: 0)
         } else {
-            List(model.searchHits) { hit in
-                Button { model.openHit(hit) } label: {
-                    SearchHitRow(
-                        hit: hit,
-                        peerName: model.peers.first { $0.id == hit.peer }?.name
-                            ?? String(hit.peer.prefix(8)))
+            List {
+                if !contacts.isEmpty {
+                    Section("Contacts") {
+                        ForEach(contacts) { peer in
+                            Button {
+                                let pid = peer.id
+                                model.search = ""
+                                model.selected = pid
+                            } label: {
+                                SidebarRow(peer: peer, unread: model.unread[peer.id] ?? 0,
+                                           preview: model.lastPreviews[peer.id])
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                 }
-                .buttonStyle(.plain)
+                if !model.searchHits.isEmpty {
+                    Section("Messages") {
+                        ForEach(model.searchHits) { hit in
+                            Button { model.openHit(hit) } label: {
+                                SearchHitRow(
+                                    hit: hit,
+                                    peerName: model.peers.first { $0.id == hit.peer }?.name
+                                        ?? String(hit.peer.prefix(8)))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
             }
             .listStyle(.sidebar)
         }

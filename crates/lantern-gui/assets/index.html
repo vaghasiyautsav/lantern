@@ -63,6 +63,15 @@ body{
   background:var(--accent);color:#fff;font-size:11px;font-weight:600;
   display:grid;place-items:center}
 .empty-roster{padding:var(--s5) var(--s4);color:var(--text-3);font-size:13px;line-height:1.6}
+.rsearch{margin:0 var(--s3) var(--s2);width:calc(100% - var(--s3)*2);padding:6px 10px;
+  border:1px solid var(--border);border-radius:var(--r-sm);background:var(--surface);
+  color:var(--text-1);font:inherit;font-size:12.5px;outline:none}
+.rsearch:focus{border-color:var(--accent)}
+.peer.offline{opacity:.55}
+.hit{padding:8px var(--s2);border-radius:var(--r-sm);cursor:pointer}
+.hit:hover{background:var(--surface-sunken)}
+.hit .htop{display:flex;justify-content:space-between;font-size:11.5px;font-weight:600;color:var(--text-2);margin-bottom:2px}
+.hit .hbody{font-size:12.5px;color:var(--text-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 /* conversation */
 .conv{display:flex;flex-direction:column;min-height:0}
 .convbar{height:56px;flex:0 0 auto;display:flex;align-items:center;gap:var(--s3);
@@ -81,6 +90,17 @@ body{
 .mhead .n{font-weight:600;font-size:13.5px}
 .mhead .t{font-size:11.5px;color:var(--text-3)}
 .mtext{font-size:14px;white-space:pre-wrap;word-break:break-word}
+.mact{opacity:0;border:0;background:transparent;color:var(--text-3);cursor:pointer;font-size:12px;padding:0 4px;margin-left:6px}
+.msg:hover .mact{opacity:1}
+.mact:hover{color:var(--text-1)}
+.quote{border-left:2px solid var(--accent);padding:3px 8px;margin-bottom:4px;
+  background:var(--surface-sunken);border-radius:0 var(--r-sm) var(--r-sm) 0;font-size:12px;color:var(--text-2)}
+.quote b{font-weight:600;color:var(--text-1);margin-right:6px}
+.replybar{display:none;align-items:center;gap:var(--s2);padding:6px var(--s3);
+  border-bottom:1px solid var(--border);background:var(--surface-sunken);font-size:12px;color:var(--text-2)}
+.replybar.show{display:flex}
+.psel{border:1px solid var(--border);border-radius:var(--r-sm);background:var(--surface);
+  color:var(--text-2);font:inherit;font-size:11.5px;padding:2px 6px}
 .ticks{font-size:11px;color:var(--accent);margin-left:4px}
 .ticks.pending{color:var(--text-3)}
 .fcard{margin-top:var(--s2);max-width:420px;background:var(--surface-raised);
@@ -162,6 +182,7 @@ body{
       <button class="ibtn" id="refresh-btn" style="width:22px;height:22px;font-size:12px"
         title="Look for people again now — Lantern also checks on its own">⟳</button>
     </div>
+    <input class="rsearch" id="search-input" type="search" placeholder="Search messages…" autocomplete="off">
     <div class="linknote" id="linknote"></div>
     <div class="rlist" id="rlist">
       <div class="empty-roster" id="empty-roster">
@@ -192,6 +213,10 @@ body{
     </div>
     <div class="composer" id="composer" style="display:none">
       <div class="cbox">
+        <div class="replybar" id="reply-bar">
+          <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" id="reply-preview"></span>
+          <button class="ibtn" id="reply-cancel" title="Cancel reply" style="width:22px;height:22px;font-size:12px">✕</button>
+        </div>
         <textarea id="input" placeholder="Message…  (drop a file anywhere to send it)" rows="1"></textarea>
         <div class="cbar">
           <button class="ibtn" id="attach" title="Send a file">📎</button>
@@ -208,6 +233,11 @@ body{
 <div class="statusbar">
   <span id="peer-count">0 peers</span>
   <span id="net-line"></span>
+  <select class="psel" id="presence-sel" title="How you appear to others on the LAN">
+    <option value="active">Available</option>
+    <option value="away">Away</option>
+    <option value="dnd">Do Not Disturb</option>
+  </select>
   <div class="spacer"></div>
   <span id="xfer-line"></span>
 </div>
@@ -259,16 +289,29 @@ let PEERS = [];           // [{id,name,host,addr,verified,words}]
 let CURRENT = null;       // selected peer id (hex)
 let UNREAD = {};          // id -> count
 let FILES = {};           // xid -> {name,size,dir,state,detail}
-let sending = false;
+let MSG_INDEX = {};       // mid -> {author,text} for quote strips
+let EARLY_ACKS = {};      // mid -> 'delivered'|'opened' if WS beats HTTP
+let REPLY_TO = null;      // {mid,author,text}
+let SEARCH_Q = '';
+let SEARCH_HITS = [];
+let searchTimer = null;
 
 const avColor = id => AV_COLORS[parseInt(id.slice(0,4),16) % AV_COLORS.length];
-const initials = n => n.split(/\s+/).map(w=>w[0]).join('').slice(0,2).toUpperCase();
+const initials = n => (n || '?').split(/\s+/).filter(Boolean).map(w=>w[0]).join('').slice(0,2).toUpperCase() || '?';
 const fmtTime = ts => new Date(ts).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
 const fmtSize = b => { const u=['B','KB','MB','GB']; let i=0,v=b;
   while(v>=1024&&i<3){v/=1024;i++} return i? v.toFixed(1)+' '+u[i] : b+' B'; };
 const esc = s => { const d=document.createElement('div'); d.textContent=s; return d.innerHTML; };
 
 async function api(path, opts){ const r = await fetch(path, opts); return r.json(); }
+
+function setReply(item){
+  REPLY_TO = item;
+  if(!item){ $('reply-bar').classList.remove('show'); return; }
+  $('reply-preview').innerHTML = `Replying to <b>${esc(item.author)}</b>: ${esc(item.text)}`;
+  $('reply-bar').classList.add('show');
+  $('input').focus();
+}
 
 /* "12.0 MB of 40.0 MB · 8.4 MB/s · 3 s left" — speed and ETA are dropped
    rather than guessed when the engine can't measure them yet. */
@@ -284,7 +327,7 @@ async function boot(){
   // Badges survive a restart: they come from the store, not this tab.
   for(const u of await api('/api/unread')) UNREAD[u.peer] = u.n;
   $('me-line').textContent = ME.name + ' · ' + ME.short + '…';
-  $('me-words').innerHTML = ME.words.map((w,i)=>`<span>${i+1} <b>${w}</b></span>`).join('');
+  $('me-words').innerHTML = ME.words.map((w,i)=>`<span>${i+1} <b>${esc(w)}</b></span>`).join('');
   $('net-line').textContent = 'discovery active';
   await refreshPeers();
   api('/api/link').then(showLink).catch(()=>{});
@@ -298,18 +341,54 @@ async function refreshPeers(){
 
 function renderRoster(){
   const list = $('rlist');
+  list.querySelectorAll('.peer,.hit,.empty-search').forEach(e=>e.remove());
+  if(SEARCH_Q){
+    $('empty-roster').style.display = 'none';
+    if(!SEARCH_HITS.length){
+      const empty = document.createElement('div');
+      empty.className = 'empty-roster empty-search';
+      empty.textContent = `No messages match “${SEARCH_Q}”.`;
+      list.appendChild(empty);
+      return;
+    }
+    for(const hit of SEARCH_HITS){
+      const p = PEERS.find(x=>x.id===hit.peer);
+      const who = hit.outgoing ? 'you' : (p ? p.name : hit.peer.slice(0,8));
+      const el = document.createElement('div');
+      el.className = 'hit';
+      el.innerHTML = `<div class="htop"><span>${esc(who)}</span><span>${fmtTime(hit.ts)}</span></div>`
+        + `<div class="hbody">${hit.sealed && !hit.outgoing ? '🔒 Sealed message' : esc(hit.text)}</div>`;
+      el.onclick = () => {
+        SEARCH_Q = ''; SEARCH_HITS = []; $('search-input').value = '';
+        select(hit.peer);
+      };
+      list.appendChild(el);
+    }
+    return;
+  }
   $('empty-roster').style.display = PEERS.length ? 'none' : 'block';
-  list.querySelectorAll('.peer').forEach(e=>e.remove());
-  for(const p of PEERS){
+  const sorted = [...PEERS].sort((a,b) => {
+    const ga = a.group || '', gb = b.group || '';
+    if((ga==='') !== (gb==='')) return ga==='' ? 1 : -1;
+    if(ga !== gb) return ga.localeCompare(gb);
+    if(a.online !== b.online) return a.online ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+  for(const p of sorted){
     const el = document.createElement('div');
-    el.className = 'peer' + (p.id===CURRENT?' active':'');
+    el.className = 'peer' + (p.id===CURRENT?' active':'') + (p.online===false?' offline':'');
     el.onclick = () => select(p.id);
     const unread = UNREAD[p.id] || 0;
+    const statusSub = p.online===false ? 'offline'
+      : p.state==='away' ? 'away'
+      : p.state==='dnd' ? 'do not disturb'
+      : (p.status || '');
+    const meta = [p.group, p.host, statusSub].filter(Boolean).map(esc).join(' · ');
     el.innerHTML = `
-      <div class="av" style="background:${avColor(p.id)}">${initials(p.name)}</div>
+      <div class="av" style="background:${avColor(p.id)}">${esc(initials(p.name))}</div>
       <div style="min-width:0">
         <div class="pname">${esc(p.name)} ${p.verified?'<span class="vbadge" title="Verified">✓</span>':''}</div>
-        <div class="psub">${p.group?esc(p.group)+' · ':''}${esc(p.host)}${p.online===false?' · offline':p.state==='away'?' · away':p.state==='dnd'?' · do not disturb':''}</div>
+        <div class="psub">${meta}</div>
       </div>
       ${unread?`<div class="badge">${unread}</div>`:''}`;
     list.appendChild(el);
@@ -318,7 +397,7 @@ function renderRoster(){
 }
 
 async function select(id){
-  CURRENT = id; UNREAD[id] = 0;
+  CURRENT = id; UNREAD[id] = 0; MSG_INDEX = {}; setReply(null);
   api('/api/mark-read/'+id, {method:'POST'}).catch(()=>{});
   const p = PEERS.find(x=>x.id===id); if(!p) return;
   renderRoster();
@@ -328,14 +407,14 @@ async function select(id){
   $('conv-av').style.background = avColor(id);
   $('conv-av').textContent = initials(p.name);
   $('conv-name').textContent = p.name;
-  $('conv-sub').textContent = p.host + ' · ' + p.addr;
+  $('conv-sub').textContent = p.host + ' · ' + p.addr + (p.online===false ? ' · offline' : '');
   updateVerifyBtn(p);
   const hist = await api('/api/history/'+id);
   const t = $('thread'); t.innerHTML = '';
   for(const m of hist){
-    if(m.sealed && !m.outgoing) appendSealed(p.name, id, m.ts, m.mid);
+    if(m.sealed && !m.outgoing) appendSealed(p.name, id, m.ts, m.mid, m.reply_to);
     else appendMsg(m.outgoing ? ME.name : p.name,
-      m.outgoing ? 'me' : id, m.text, m.ts, m.mid, m.outgoing, m.state);
+      m.outgoing ? 'me' : id, m.text, m.ts, m.mid, m.outgoing, m.state, m.reply_to);
   }
   t.scrollTop = t.scrollHeight;
   $('input').focus();
@@ -347,20 +426,34 @@ function updateVerifyBtn(p){
   b.className = 'vbtn' + (p.verified ? ' trusted' : '');
 }
 
-function appendMsg(name, colorKey, text, ts, mid, outgoing, state){
+function appendMsg(name, colorKey, text, ts, mid, outgoing, state, replyTo){
   const t = $('thread');
+  if(mid) MSG_INDEX[mid] = {author: name, text};
   const el = document.createElement('div');
   el.className = 'msg'; el.dataset.mid = mid || '';
   const color = colorKey==='me' ? 'var(--accent)' : avColor(colorKey);
   const ticks = outgoing
-    ? `<span class="ticks ${state>=1?'':'pending'}" data-ticks>${state>=1?'✓✓':'◷'}</span>` : '';
+    ? `<span class="ticks ${state>=1?'':'pending'}" data-ticks>${state>=2?'✓✓ opened':state>=1?'✓✓':'◷'}</span>` : '';
+  const quoted = replyTo && MSG_INDEX[replyTo]
+    ? `<div class="quote"><b>${esc(MSG_INDEX[replyTo].author)}</b>${esc(MSG_INDEX[replyTo].text.slice(0,90))}</div>` : '';
+  const acts = mid
+    ? `<button class="mact" data-reply title="Reply">↩</button><button class="mact" data-del title="Delete from this machine">✕</button>`
+    : '';
   el.innerHTML = `
-    <div class="av" style="background:${color}">${initials(name)}</div>
+    <div class="av" style="background:${color}">${esc(initials(name))}</div>
     <div style="min-width:0">
       <div class="mhead"><span class="n">${esc(name)}</span>
-        <span class="t">${fmtTime(ts)}</span>${ticks}</div>
+        <span class="t">${fmtTime(ts)}</span>${ticks}${acts}</div>
+      ${quoted}
       <div class="mtext">${esc(text)}</div>
     </div>`;
+  if(mid){
+    el.querySelector('[data-reply]').onclick = () => setReply({mid, author: name, text: MSG_INDEX[mid]?.text || text});
+    el.querySelector('[data-del]').onclick = async () => {
+      await api('/api/message/'+mid, {method:'DELETE'});
+      el.remove();
+    };
+  }
   t.appendChild(el);
   t.scrollTop = t.scrollHeight;
   return el;
@@ -369,8 +462,8 @@ function appendMsg(name, colorKey, text, ts, mid, outgoing, state){
 /* A sealed message: envelope until clicked. Opening tells the sender —
    that is the point — and the text comes from history, where it already
    sits; the event stream deliberately never carried it. */
-function appendSealed(name, colorKey, ts, mid){
-  const el = appendMsg(name, colorKey, '', ts, mid, false, 1);
+function appendSealed(name, colorKey, ts, mid, replyTo){
+  const el = appendMsg(name, colorKey, '🔒 Sealed message', ts, mid, false, 1, replyTo);
   const body = el.querySelector('.mtext');
   body.innerHTML = '<button class="vbtn">🔒 Sealed message — click to open</button>';
   body.querySelector('button').onclick = async (e) => {
@@ -378,6 +471,7 @@ function appendSealed(name, colorKey, ts, mid){
     await api('/api/open/'+mid, {method:'POST'});
     const hist = await api('/api/history/'+CURRENT);
     const m = hist.find(x=>x.mid===mid);
+    if(m) MSG_INDEX[mid] = {author: name, text: m.text};
     body.textContent = m ? m.text : '(reopen the conversation to read)';
   };
   return el;
@@ -401,7 +495,7 @@ function appendFileCard(xid, who, colorKey, name, size, state, detail){
     el.className = 'msg'; el.dataset.xid = xid;
     const color = colorKey==='me' ? 'var(--accent)' : avColor(colorKey);
     el.innerHTML = `
-      <div class="av" style="background:${color}">${initials(who)}</div>
+      <div class="av" style="background:${color}">${esc(initials(who))}</div>
       <div style="min-width:0">
         <div class="mhead"><span class="n">${esc(who)}</span>
           <span class="t">${fmtTime(Date.now())}</span></div>
@@ -429,19 +523,42 @@ function appendFileCard(xid, who, colorKey, name, size, state, detail){
 
 async function sendCurrent(){
   const text = $('input').value.trim();
-  if(!text || !CURRENT || sending) return;
-  sending = true; $('send-btn').disabled = true;
+  if(!text || !CURRENT) return;
+  const targetPeer = CURRENT;
+  const sealed = $('seal').classList.contains('active');
+  const reply_to = REPLY_TO ? REPLY_TO.mid : null;
+  $('input').value = '';
+  $('seal').classList.remove('active'); // one seal per press
+  setReply(null);
+  $('input').focus();
+  const tempId = 'local-' + Math.random().toString(36).slice(2);
+  const el = appendMsg(ME.name, 'me', (sealed?'🔒 ':'')+text, Date.now(), tempId, true, 0, reply_to);
   try{
-    const sealed = $('seal').classList.contains('active');
     const r = await api('/api/msg', {method:'POST',
       headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({peer: CURRENT, text, sealed})});
+      body: JSON.stringify({peer: targetPeer, text, sealed, reply_to})});
     if(r.mid){
-      $('input').value = '';
-      $('seal').classList.remove('active'); // one seal per press
-      appendMsg(ME.name, 'me', (sealed?'🔒 ':'')+text, Date.now(), r.mid, true, 0);
-    } else banner('Send failed: '+(r.error||'unknown'));
-  } finally { sending=false; $('send-btn').disabled=false; $('input').focus(); }
+      el.dataset.mid = r.mid;
+      MSG_INDEX[r.mid] = MSG_INDEX[tempId] || {author: ME.name, text};
+      delete MSG_INDEX[tempId];
+      const early = EARLY_ACKS[r.mid];
+      if(early){
+        delete EARLY_ACKS[r.mid];
+        const ticks = el.querySelector('[data-ticks]');
+        if(ticks){
+          ticks.textContent = early === 'opened' ? '✓✓ opened' : '✓✓';
+          ticks.classList.remove('pending');
+        }
+      }
+    } else {
+      el.remove();
+      banner('Send failed: '+(r.error||'unknown'));
+    }
+  } catch {
+    el.remove();
+    $('input').value = text;
+    banner('Send failed — engine did not answer.');
+  }
 }
 
 async function sendFile(file){
@@ -491,8 +608,8 @@ function handleEvent(ev){
     case 'link': showLink(ev); break;
     case 'msg': {
       if(ev.peer === CURRENT){
-        if(ev.sealed) appendSealed(ev.peer_name, ev.peer, ev.ts, ev.mid);
-        else appendMsg(ev.peer_name, ev.peer, ev.text, ev.ts, ev.mid, false, 1);
+        if(ev.sealed) appendSealed(ev.peer_name, ev.peer, ev.ts, ev.mid, ev.reply_to);
+        else appendMsg(ev.peer_name, ev.peer, ev.text, ev.ts, ev.mid, false, 1, ev.reply_to);
         api('/api/mark-read/'+ev.peer, {method:'POST'}).catch(()=>{});
       } else {
         UNREAD[ev.peer] = (UNREAD[ev.peer]||0)+1; renderRoster();
@@ -502,18 +619,21 @@ function handleEvent(ev){
     case 'delivered': {
       const el = document.querySelector(`[data-mid="${ev.mid}"] [data-ticks]`);
       if(el){ el.textContent='✓✓'; el.classList.remove('pending'); }
+      else EARLY_ACKS[ev.mid] = 'delivered';
       break;
     }
     case 'opened': {
       // The seal we sent was broken — the part of sealing people care about.
       const el = document.querySelector(`[data-mid="${ev.mid}"] [data-ticks]`);
       if(el){ el.textContent='✓✓ opened'; el.classList.remove('pending'); }
+      else EARLY_ACKS[ev.mid] = 'opened';
       break;
     }
     case 'file-offer-pending': {
       // A stranger's file over the cap: nothing fetched until a click.
       const who = esc(ev.peer_name), nm = esc(ev.name);
       const b = $('banner');
+      clearTimeout(banner._t);
       b.innerHTML = `${who} wants to send "${nm}" (${fmtSize(ev.size)}) — they are not verified. `+
         `<button class="vbtn" data-a>Accept</button> <button class="vbtn" data-d>Decline</button>`;
       b.classList.add('show');
@@ -564,7 +684,7 @@ function handleEvent(ev){
 $('verify-btn').onclick = () => {
   const p = PEERS.find(x=>x.id===CURRENT); if(!p) return;
   $('vm-name').textContent = p.name;
-  $('vm-words').innerHTML = p.words.map((w,i)=>`<span>${i+1} <b>${w}</b></span>`).join('');
+  $('vm-words').innerHTML = p.words.map((w,i)=>`<span>${i+1} <b>${esc(w)}</b></span>`).join('');
   $('vm-trust').onclick = async () => {
     await api('/api/trust',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({peer:CURRENT})});
@@ -586,6 +706,7 @@ $('clear-btn').onclick = async () => {
   const r = await api('/api/history/'+CURRENT, {method:'DELETE'});
   const n = r.deleted || 0;
   $('thread').innerHTML = '';
+  MSG_INDEX = {}; setReply(null);
   UNREAD[CURRENT] = 0; renderRoster();
   banner(n ? `Deleted ${n} message${n===1?'':'s'} from this machine. `
              + `${who} still has their copy.`
@@ -644,7 +765,25 @@ $('refresh-btn').onclick = async () => {
 /* composer */
 $('input').addEventListener('keydown', e=>{
   if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); sendCurrent(); }
+  if(e.key==='Escape' && REPLY_TO){ setReply(null); }
 });
+$('reply-cancel').onclick = () => setReply(null);
+$('search-input').addEventListener('input', e => {
+  const q = e.target.value.trim();
+  clearTimeout(searchTimer);
+  SEARCH_Q = q;
+  if(!q){ SEARCH_HITS = []; renderRoster(); return; }
+  searchTimer = setTimeout(async () => {
+    SEARCH_HITS = await api('/api/search?q=' + encodeURIComponent(q));
+    if(SEARCH_Q === q) renderRoster();
+  }, 150);
+});
+$('presence-sel').onchange = async e => {
+  const state = e.target.value;
+  await api('/api/presence', {method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({state, away: state === 'away'})});
+};
 $('send-btn').onclick = sendCurrent;
 $('seal').onclick = () => $('seal').classList.toggle('active');
 $('attach').onclick = () => $('file-input').click();

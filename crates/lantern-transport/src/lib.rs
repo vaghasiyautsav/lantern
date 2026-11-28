@@ -272,6 +272,12 @@ impl Transport {
         Ok(conn)
     }
 
+    /// Accept the next incoming handshake without completing it inline,
+    /// so a slow peer handshake does not stall subsequent connections.
+    pub async fn accept_incoming(&self) -> Option<quinn::Incoming> {
+        self.endpoint.accept().await
+    }
+
     /// Accept the next inbound connection.
     pub async fn accept(&self) -> Option<quinn::Connection> {
         loop {

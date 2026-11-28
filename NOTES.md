@@ -503,10 +503,12 @@ cross-builds with mingw and produces `lantern-windows-x64.zip` carrying
 with Microsoft's toolchain, which is a different claim from "we can package
 it".
 
-**The version is hand-maintained in five places** — `Cargo.toml`,
-`packaging/make-deb.sh`, `packaging/make-dmg.sh`, and twice in `install.sh`.
-Nothing checks that they agree. Bump them together or a `.deb` will claim a
-version the binary inside it does not.
+**Versioning & packaging:** `Cargo.toml` is the single source of truth for the
+version — `packaging/make-deb.sh`, `packaging/make-dmg.sh`, and `install.sh` now
+parse `version` from `Cargo.toml` instead of duplicating `0.2.4` across five
+places. `packaging/make-deb.sh` also uses `local.lantern.gtk.desktop` with
+`StartupWMClass=local.lantern.gtk` so `.deb` installs get the laltain dock
+icon on Wayland/X11 instead of a generic placeholder.
 
 ### 18 Aug 2026, evening — the ipmsg-gap batch
 
@@ -789,19 +791,19 @@ LANTERN_BROADCAST=false`. Nothing reaches the LAN or the real instance on
 
 ## Open defects
 
-1. **Safety words encode 80 bits, not 88.** `safety_words` takes 11 bits per
-   position then does `idx % 1024`, discarding the top bit of each group; two
-   fingerprints differing only in those 8 bits render identically. DESIGN
-   §3.2 is itself inconsistent ("2048-word list … two 1024-word halves" *and*
-   "88 bits" cannot both hold). Not a break — 2⁸⁰ is unreachable — but pick
-   one: shrink the claim to 80, or grow the list to 4096 words in two
-   2048-word halves. Changes every displayed fingerprint, so it is a product
-   decision.
-2. **Wordlist is a procedural CVCV placeholder**, not screened for
-   near-homophones. DESIGN §3.2 requires a curated list before real use.
-3. **Discovery cannot cross a subnet.** Broadcast only; mDNS-SD and anchors
+1. **Wordlist is still a procedural CVCV placeholder** (DESIGN §3.2 wants a
+   natural-language phonetic wordlist screened for near-homophones before
+   widespread use). The 80-bit extraction and half-overlap bugs are now fixed
+   in `lantern-crypto`: `safety_words` reads 8 contiguous 10-bit slices from
+   `fp[..10]` (zero discarded bits across 2 × 1024 halves), and the two halves
+   use disjoint initial consonants (`b/d/f/g/k/l/m/n` vs `p/r/s/t/v/w/y/z`).
+   *(Note: changing `safety_words` changes displayed words relative to 0.2.4.)*
+2. **Discovery cannot cross a subnet.** Broadcast only; mDNS-SD and anchors
    unimplemented. Two VLANs will never see each other.
-4. **No IPv6 discovery** — the RFC 3306 group from §2.2 is designed, absent.
+3. **No IPv6 discovery** — the RFC 3306 group from §2.2 is designed, absent.
+4. **Pending shell parity screens (DESIGN §5.3):** Transfer Center, Log
+   Viewer, Command Palette, Screenshot Annotator, and `group` settings UI are
+   still unbuilt across shells; `lantern-ipmsg` (Phase 7) is unbuilt.
 
 ## Conventions (non-negotiable)
 
@@ -866,13 +868,59 @@ invisible until the others list 3941 in `--targets`/`LANTERN_TARGETS` too.
   `DEVELOPER_DIR=/Library/Developer/CommandLineTools swiftc …`. Building
   against the Xcode toolchain alone hides it.
 
-## Pending: the Windows CI job should ship a package, not three .exes
+## Audit & hardening pass (uncompiled in snap sandbox)
 
-`packaging/make-windows.sh` stages `Start-Lantern.cmd` and a README beside
-the binaries; the `windows` job in `ci.yml` uploads the bare .exes. Without a
-launcher the first thing a Windows user meets is a console that appears to do
-nothing, so the job should build the same package the script does.
+An end-to-end audit across crates, shells, and packaging landed the following
+changes in the working tree (run `cargo test --workspace` and `cargo clippy
+--workspace --all-targets -- -D warnings` on a host with Cargo before
+committing, plus `swiftc` on macOS):
 
-Not done from the Mac: that machine's GitHub token has no `workflow` scope,
-so it cannot push any change under `.github/workflows/`. **Whoever is on the
-Linux box can — do it there**, or grant the Mac's token the scope.
+- **Beacon parser (`lantern-proto`):** reject trailing CBOR payload bytes,
+  duplicate CBOR map keys, and out-of-range integer values (`port`, `caps`)
+  instead of truncating with `as`.
+- **Safety words (`lantern-crypto`):** fixed `fp[..10]` contiguous 80-bit
+  extraction (no discarded bits) and made even/odd halves consonant-disjoint.
+- **Transport (`lantern-transport`, `lantern-core`):** added
+  `Transport::accept_incoming()` so `spawn_accept_loop` completes QUIC/TLS
+  handshakes per spawned task instead of letting one stalled peer block accepts;
+  guarded session cleanup with `same_channel` so an old closing stream cannot
+  evict a newer session for the same peer.
+- **File integrity & bounds (`lantern-core`):** rejected `OfferFile` with
+  `chunk_size > CHUNK_SIZE`, guarded stream reads against buffer overflow,
+  verified assembled file size and whole-file BLAKE3 root in
+  `PartialState::finalize` before moving to `Downloads`, deduplicated
+  `AcceptFile.need` indices with exact `already` byte math, fixed
+  `reply_to_offer` dropping `pending_offers` before finalize error recovery,
+  and tightened `sanitize_filename` against control and Windows-illegal chars.
+- **Offline sealed queue & replies (`lantern-store`, `lantern-core`,
+  `lantern-gui`):** preserved `sealed` across queued offline messages while
+  limiting `Store::open_message` to `outgoing = 0`; added `send_sealed_reply`
+  so sealed replies preserve `reply_to`.
+- **Shells (`linux-native`, `lantern-cli`, `lantern-gui`, `Lantern.swift`):**
+  fixed GTK `"Your safety words"` tooltip using `fingerprint_words()` (it was
+  hashing raw pubkey bytes instead of the BLAKE3 digest!), fixed GTK empty
+  search state resetting to peer roster, added `/open` and `/presence` to CLI,
+  added search bar, reply quotes, presence selector, delete, and XSS-safe
+  `initials()` escaping in web `index.html`, and allowed macOS text queueing to
+  offline peers plus `"Opened"` seal receipts.
+- **Responsive UX & WhatsApp-Mac feel (`lantern-core`, `update`, `lantern-gui`,
+  `Lantern.swift`, `linux-native`, `packaging/update.sh`):**
+  - `Core::send_inner` fast-paths warm sessions and moves cold QUIC dials +
+    flush loops to the background so sending never stalls UIs for the 8s
+    handshake timeout.
+  - `update::start` drops its redundant pre-handoff `git fetch`,
+    `/api/update/apply` runs `spawn_blocking`, `update.sh --handoff` checks both
+    `lantern-gui` and `lantern-gtk` up to 5s, and GTK closes cleanly 1s after
+    starting the updater (mirroring macOS).
+  - macOS (`Lantern.swift`): cached `DateFormatter`s (`DateFormats`), O(1)
+    `itemsById` quote map, per-peer `historyCache` (0ms chat switching with
+    no empty flash), optimistic 0ms send, sidebar `lastPreviews` + timestamps,
+    unified contact+message search, unchanged-roster diff skip, removed 300ms
+    non-animated scroll delay, and WhatsApp-style `✓` / `✓✓` checkmarks.
+  - Linux (`linux-native`): fixed `MessageDelivered` / `MessageOpened` forever
+    leaving ticks at `◷`, added `early_acks`, async history/search/delete/clear/update
+    off the GTK main thread, 140ms search debounce + contact search, `last_roster_sig`
+    rebuild skip, coalesced idle auto-scroll, WhatsApp-style 5-minute run grouping,
+    reply quotes (`msg.reply` + Esc strip), DND header toggle, and offline notice bar.
+- **Windows CI package note (resolved):** `.github/workflows/ci.yml` already
+  runs `bash packaging/make-windows.sh` and uploads `dist/lantern-windows-x64.zip`.

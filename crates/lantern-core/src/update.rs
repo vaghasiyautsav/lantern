@@ -270,14 +270,28 @@ pub fn log_path(data_dir: &Path) -> PathBuf {
 /// `update.state`; nothing is streamed back through here, since the process
 /// that would stream it is the one being replaced.
 pub fn start(data_dir: &Path) -> Result<(), String> {
-    let check = check_blocking();
-    if let Some(reason) = check.blocked {
-        return Err(reason);
-    }
-    let repo = check
-        .build
+    let build = BuildInfo::current();
+    let repo = build
         .repo
+        .clone()
         .ok_or_else(|| "No source checkout to update from.".to_string())?;
+    if !repo.join(".git").exists() {
+        return Err(format!(
+            "The working copy this was built from ({}) is gone, so there's \
+             nothing to update from.",
+            repo.display()
+        ));
+    }
+    if !git(&repo, &["status", "--porcelain"])
+        .unwrap_or_default()
+        .is_empty()
+    {
+        return Err(format!(
+            "There are uncommitted changes in {} — Lantern won't touch them. \
+             Commit or stash them, then update.",
+            repo.display()
+        ));
+    }
     let script = repo.join("packaging/update.sh");
     if !script.exists() {
         return Err(format!(
@@ -293,8 +307,8 @@ pub fn start(data_dir: &Path) -> Result<(), String> {
     // before it did has none — and this binary knows exactly what it was
     // built from, so say so rather than let the script think it's current.
     let stamp = data_dir.join("installed-commit");
-    if !stamp.exists() && check.build.commit != "unknown" {
-        std::fs::write(&stamp, format!("{}\n", check.build.commit)).ok();
+    if !stamp.exists() && build.commit != "unknown" {
+        std::fs::write(&stamp, format!("{}\n", build.commit)).ok();
     }
 
     // `sh -c` exits at once, leaving the script parented to init and immune

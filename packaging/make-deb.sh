@@ -3,7 +3,8 @@
 set -e
 cd "$(dirname "$0")/.."
 
-VERSION=0.2.4
+VERSION=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+[ -n "$VERSION" ] || { echo "could not read version from Cargo.toml" >&2; exit 1; }
 ARCH=$(dpkg --print-architecture 2>/dev/null || echo amd64)
 STAGE=$(mktemp -d)/lantern-deb
 
@@ -37,7 +38,9 @@ Description: Serverless LAN messenger
  network diagnostic (lantern-doctor).
 EOF
 
-cat > "$STAGE/usr/share/applications/lantern.desktop" <<'EOF'
+# Filename must match GTK's application_id ("local.lantern.gtk") so Wayland/GNOME
+# matches the window to its launcher icon (see install.sh).
+cat > "$STAGE/usr/share/applications/local.lantern.gtk.desktop" <<'EOF'
 [Desktop Entry]
 Name=Lantern
 Comment=Serverless LAN messenger
@@ -47,6 +50,7 @@ Terminal=false
 Type=Application
 Categories=Network;InstantMessaging;
 Keywords=lan;chat;messenger;file;transfer;
+StartupWMClass=local.lantern.gtk
 EOF
 
 OUT="lantern_${VERSION}_${ARCH}.deb"

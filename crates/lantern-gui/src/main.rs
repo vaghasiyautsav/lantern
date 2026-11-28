@@ -500,7 +500,7 @@ async fn send_msg(
     // itself is still worth sending.
     let reply_to = req.reply_to.as_deref().and_then(|r| Uuid::parse_str(r).ok());
     let sent = if req.sealed {
-        app.core.send_sealed(pid, &req.text).await
+        app.core.send_sealed_reply(pid, &req.text, reply_to).await
     } else {
         app.core.send_reply(pid, &req.text, reply_to).await
     };
@@ -679,7 +679,11 @@ async fn update_check(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
 /// would be the lie. Shells read `/api/update/state` (or the state file)
 /// afterwards.
 async fn update_apply(State(app): State<Arc<App>>) -> impl IntoResponse {
-    match app.core.start_update() {
+    let core = app.core.clone();
+    let res = tokio::task::spawn_blocking(move || core.start_update())
+        .await
+        .unwrap_or_else(|_| Err("The updater crashed while starting.".into()));
+    match res {
         Ok(()) => Json(json!({
             "started": true,
             "note": "Lantern will close, rebuild itself, and reopen. \

@@ -229,8 +229,43 @@ impl PartialState {
         Ok(())
     }
 
-    /// All chunks verified: move into downloads under a collision-safe name.
-    fn finalize(self, downloads: &std::path::Path, name: &str) -> anyhow::Result<PathBuf> {
+    /// All chunks verified: check whole-file size and BLAKE3 root, then move
+    /// into downloads under a collision-safe name.
+    fn finalize(
+        self,
+        downloads: &std::path::Path,
+        name: &str,
+        expected_size: u64,
+        expected_root: &[u8; 32],
+    ) -> anyhow::Result<PathBuf> {
+        {
+            use std::io::Read;
+            let meta = std::fs::metadata(&self.data_path)?;
+            if meta.len() != expected_size {
+                std::fs::remove_file(&self.data_path).ok();
+                std::fs::remove_file(&self.sidecar_path).ok();
+                anyhow::bail!(
+                    "assembled file size mismatch: got {}, expected {}",
+                    meta.len(),
+                    expected_size
+                );
+            }
+            let mut f = std::fs::File::open(&self.data_path)?;
+            let mut hasher = blake3::Hasher::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            if hasher.finalize().as_bytes() != expected_root {
+                std::fs::remove_file(&self.data_path).ok();
+                std::fs::remove_file(&self.sidecar_path).ok();
+                anyhow::bail!("whole-file BLAKE3 root mismatch");
+            }
+        }
         std::fs::create_dir_all(downloads)?;
         let safe = sanitize_filename(name)?;
         let mut target = downloads.join(&safe);
@@ -348,6 +383,9 @@ struct Inner {
     /// Peers whose queued messages are being retried right now, so a burst
     /// of beacons from one peer doesn't pile up one dial per beacon.
     flushing: std::collections::HashSet<[u8; 32]>,
+    /// Set when another message or beacon requested a flush while one was
+    /// already in progress, so the active flush loops once more before exiting.
+    flush_again: std::collections::HashSet<[u8; 32]>,
     /// When we last logged that a peer's queue couldn't be delivered —
     /// once per peer per ten minutes, not once per heartbeat.
     flush_warned: HashMap<[u8; 32], Instant>,
@@ -408,6 +446,7 @@ impl Core {
                 last_ping_reply: None,
                 pending_consent: HashMap::new(),
                 flushing: std::collections::HashSet::new(),
+                flush_again: std::collections::HashSet::new(),
                 flush_warned: HashMap::new(),
             })),
             events: event_tx,
@@ -684,7 +723,7 @@ impl Core {
     }
 
     /// Send a text message; establishes the session on demand.
-    pub async fn send_message(&self, peer: [u8; 32], text: &str) -> anyhow::Result<Uuid> {
+    pub async fn send_message(self: &Arc<Self>, peer: [u8; 32], text: &str) -> anyhow::Result<Uuid> {
         self.send_reply(peer, text, None).await
     }
 
@@ -693,7 +732,7 @@ impl Core {
     /// ends, so a reply survives restarts and reads the same in history as
     /// it did live.
     pub async fn send_reply(
-        &self,
+        self: &Arc<Self>,
         peer: [u8; 32],
         text: &str,
         reply_to: Option<Uuid>,
@@ -704,13 +743,27 @@ impl Core {
     /// A sealed message: delivered like any other, but shells show a closed
     /// envelope until the receiver opens it — and the sender hears when that
     /// happens (`MessageOpened`).
-    pub async fn send_sealed(&self, peer: [u8; 32], text: &str) -> anyhow::Result<Uuid> {
+    pub async fn send_sealed(self: &Arc<Self>, peer: [u8; 32], text: &str) -> anyhow::Result<Uuid> {
         self.send_inner(peer, text, None, true).await
+    }
+
+    /// A sealed reply to `reply_to`.
+    pub async fn send_sealed_reply(
+        self: &Arc<Self>,
+        peer: [u8; 32],
+        text: &str,
+        reply_to: Option<Uuid>,
+    ) -> anyhow::Result<Uuid> {
+        self.send_inner(peer, text, reply_to, true).await
     }
 
     /// One line to everyone announcing this group label. Best-effort per
     /// member: an unreachable member's copy queues like any other message.
-    pub async fn send_to_group(&self, group: &str, text: &str) -> Vec<([u8; 32], Uuid)> {
+    pub async fn send_to_group(
+        self: &Arc<Self>,
+        group: &str,
+        text: &str,
+    ) -> Vec<([u8; 32], Uuid)> {
         let members: Vec<[u8; 32]> = self
             .peers()
             .await
@@ -728,7 +781,7 @@ impl Core {
     }
 
     async fn send_inner(
-        &self,
+        self: &Arc<Self>,
         peer: [u8; 32],
         text: &str,
         reply_to: Option<Uuid>,
@@ -754,85 +807,95 @@ impl Core {
             text: text.to_string(),
             state: 0,
             reply_to,
-            sealed: false, // never sealed to its own author
+            // Persist whether the wire delivery should be sealed so offline
+            // retries preserve it; `outgoing` already marks it as ours.
+            sealed,
         })?;
 
-        // Offline queue: the row above IS the queue. If the peer cannot be
-        // reached right now, the message stays at state 0 (shells already
-        // show ◷) and flush_undelivered retries when their next beacon
-        // arrives. Files stay fail-loud — only text queues.
-        match self.ensure_session(peer).await {
-            Ok(session) => {
-                session
-                    .outbox
-                    .send(frame)
-                    .await
-                    .map_err(|_| anyhow::anyhow!("session closed"))?;
-            }
-            Err(e) => {
-                debug!("peer unreachable, queued {mid}: {e}");
+        // Fast path: if a session is already warm, enqueue immediately (<1ms).
+        // Otherwise spawn the QUIC connect + flush in the background so UIs
+        // never freeze for an 8s handshake timeout while the message is safely
+        // persisted at state 0 in SQLite.
+        let cached = self.inner.lock().await.sessions.get(&peer).cloned();
+        if let Some(session) = cached {
+            if session.outbox.send(frame).await.is_ok() {
+                return Ok(mid);
             }
         }
+        let core = Arc::clone(self);
+        tokio::spawn(async move { core.flush_undelivered(peer).await });
         Ok(mid)
     }
 
     /// Re-send everything still waiting for its delivery ack. Called when a
-    /// beacon shows the peer is reachable again; the receiver's INSERT OR
-    /// IGNORE on mid makes a duplicate re-send harmless, and its ack still
-    /// comes back to flip our state to delivered.
+    /// beacon shows the peer is reachable again (or on background dial from
+    /// `send_inner`). Loops while more queued messages arrive during connect.
     async fn flush_undelivered(&self, peer: [u8; 32]) {
-        let queued = self.store.lock().unwrap().undelivered(&peer).unwrap_or_default();
-        if queued.is_empty() {
-            return;
+        {
+            let mut g = self.inner.lock().await;
+            if !g.flushing.insert(peer) {
+                g.flush_again.insert(peer);
+                return; // active flush task will pick up anything newly queued
+            }
+            g.flush_again.remove(&peer);
         }
-        if !self.inner.lock().await.flushing.insert(peer) {
-            return; // a retry for this peer is already under way
-        }
-        let session = self.ensure_session(peer).await;
-        self.inner.lock().await.flushing.remove(&peer);
-        let session = match session {
-            Ok(s) => s,
-            Err(e) => {
-                // Said, not swallowed: "seen but never delivered" is
-                // otherwise invisible from both ends. On macOS a dial that
-                // dies like this while beacons still arrive is the Local
-                // Network permission — answering is allowed, initiating
-                // isn't.
-                let mut g = self.inner.lock().await;
-                let due = g
-                    .flush_warned
-                    .get(&peer)
-                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(600));
-                if due {
-                    g.flush_warned.insert(peer, Instant::now());
-                    let name = g
-                        .roster
-                        .get(&peer)
-                        .map(|p| p.name.clone())
-                        .unwrap_or_else(|| hex::encode(&peer[..4]));
-                    warn!(
-                        "{} queued message(s) for {name} still not delivered — couldn't \
-                         connect: {e}",
-                        queued.len()
-                    );
+
+        loop {
+            let queued = self.store.lock().unwrap().undelivered(&peer).unwrap_or_default();
+            if !queued.is_empty() {
+                match self.ensure_session(peer).await {
+                    Ok(session) => {
+                        self.inner.lock().await.flush_warned.remove(&peer);
+                        for m in queued {
+                            if session
+                                .outbox
+                                .send(ControlFrame::Msg {
+                                    mid: m.mid,
+                                    ts: m.ts,
+                                    text: m.text,
+                                    fmt: "plain".into(),
+                                    reply_to: m.reply_to,
+                                    sealed: m.sealed,
+                                    receipt: false,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let mut g = self.inner.lock().await;
+                        let due = g
+                            .flush_warned
+                            .get(&peer)
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(600));
+                        if due {
+                            g.flush_warned.insert(peer, Instant::now());
+                            let name = g
+                                .roster
+                                .get(&peer)
+                                .map(|p| p.name.clone())
+                                .unwrap_or_else(|| hex::encode(&peer[..4]));
+                            warn!(
+                                "{} queued message(s) for {name} still not delivered — couldn't \
+                                 connect: {e}",
+                                queued.len()
+                            );
+                        }
+                        g.flush_again.remove(&peer);
+                        g.flushing.remove(&peer);
+                        return;
+                    }
                 }
+            }
+
+            let mut g = self.inner.lock().await;
+            if !g.flush_again.remove(&peer) {
+                g.flushing.remove(&peer);
                 return;
             }
-        };
-        self.inner.lock().await.flush_warned.remove(&peer);
-        for m in queued {
-            let _ = session
-                .outbox
-                .send(ControlFrame::Msg {
-                    mid: m.mid,
-                    ts: m.ts,
-                    text: m.text,
-                    fmt: "plain".into(),
-                    reply_to: m.reply_to,
-                    sealed: false,
-                    receipt: false,
-                })
-                .await;
         }
     }
 
@@ -975,6 +1038,12 @@ impl Core {
             }
         };
 
+        let mut seen_need = std::collections::HashSet::with_capacity(need.len().min(total as usize));
+        let need: Vec<u32> = need
+            .into_iter()
+            .filter(|&idx| idx < total && seen_need.insert(idx))
+            .collect();
+
         // Said before the bytes move, not after: "only 3 of 180 chunks
         // needed" is context for the progress that follows it.
         let sent = need.len() as u32;
@@ -989,17 +1058,20 @@ impl Core {
             let mut buf = vec![0u8; CHUNK_SIZE as usize];
             // Chunks the peer already had count as done, so a resumed
             // transfer's progress starts where it left off instead of at zero.
-            let already = (total as u64).saturating_sub(need.len() as u64)
-                * CHUNK_SIZE as u64;
+            let need_bytes: u64 = need
+                .iter()
+                .map(|&idx| {
+                    let start = idx as u64 * CHUNK_SIZE as u64;
+                    size.saturating_sub(start).min(CHUNK_SIZE as u64)
+                })
+                .sum();
+            let already = size.saturating_sub(need_bytes);
             let mut moved = 0u64;
             // Fed `moved`, not `already + moved`: the head start didn't happen
             // now, and counting it as this second's traffic would open with a
             // fantasy speed.
             let mut meter = RateMeter::new(Instant::now());
             for idx in &need {
-                if *idx >= total {
-                    continue; // hostile need-list; skip out-of-range
-                }
                 let start = *idx as u64 * CHUNK_SIZE as u64;
                 let len = (size - start).min(CHUNK_SIZE as u64) as usize;
                 file.seek(std::io::SeekFrom::Start(start)).await?;
@@ -1172,6 +1244,7 @@ impl Core {
                                 continue;
                             };
                             if chunk_size == 0
+                                || chunk_size > CHUNK_SIZE
                                 || chunks.is_empty()
                                 || chunks.len() % 32 != 0
                                 || size == 0
@@ -1279,8 +1352,15 @@ impl Core {
                         }
                     }
                 }
-                // Session ended: drop it from the map so the next send redials.
-                inner.lock().await.sessions.remove(&peer);
+                // Session ended: drop it only if another session has not already
+                // replaced it (simultaneous dial or reconnect).
+                let mut g = inner.lock().await;
+                if g.sessions
+                    .get(&peer)
+                    .is_some_and(|s| s.outbox.same_channel(&outbox_for_acks))
+                {
+                    g.sessions.remove(&peer);
+                }
             });
         }
 
@@ -1360,7 +1440,10 @@ impl Core {
                             warn!("chunk for unknown offer {xid}; aborting stream");
                             break;
                         };
-                        if idx >= m.chunk_count() || len != m.chunk_len(idx) {
+                        if idx >= m.chunk_count()
+                            || len != m.chunk_len(idx)
+                            || len as usize > buf.len()
+                        {
                             warn!("chunk record out of bounds; aborting stream");
                             break;
                         }
@@ -1439,10 +1522,11 @@ impl Core {
                                 let partial_dir = partial_dir.clone();
                                 let downloads = downloads.clone();
                                 let root = m.root;
+                                let size = m.size;
                                 let name = m.name.clone();
                                 tokio::task::spawn_blocking(move || {
                                     PartialState::open(&partial_dir, &root)?
-                                        .finalize(&downloads, &name)
+                                        .finalize(&downloads, &name, size, &root)
                                 })
                                 .await
                             };
@@ -1612,11 +1696,18 @@ impl Core {
     fn spawn_accept_loop(self: Arc<Self>) {
         tokio::spawn(async move {
             loop {
-                let Some(conn) = self.transport.accept().await else {
+                let Some(incoming) = self.transport.accept_incoming().await else {
                     break;
                 };
                 let core = Arc::clone(&self);
                 tokio::spawn(async move {
+                    let conn = match incoming.await {
+                        Ok(c) => c,
+                        Err(e) => {
+                            debug!("inbound handshake failed: {e}");
+                            return;
+                        }
+                    };
                     let cert_id = match peer_identity(&conn) {
                         Ok(id) => id,
                         Err(e) => {
@@ -1833,8 +1924,12 @@ fn sanitize_filename(name: &str) -> anyhow::Result<String> {
     if base.is_empty() || base == "." || base == ".." || base.starts_with('.') {
         anyhow::bail!("unacceptable file name: {name:?}");
     }
-    if base.contains(':') {
-        anyhow::bail!("unacceptable file name (ADS/colon): {name:?}");
+    if base.contains(':')
+        || base
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+    {
+        anyhow::bail!("unacceptable file name (forbidden characters): {name:?}");
     }
     let upper = base
         .split('.')
@@ -1891,12 +1986,20 @@ async fn reply_to_offer(
     };
 
     if need.is_empty() {
-        // Everything already on disk: finalize now.
-        inner.lock().await.pending_offers.remove(&xid);
-        let done = PartialState::open(partial_dir, &manifest.root)
-            .and_then(|ps| ps.finalize(downloads_dir, &manifest.name));
+        // Everything already on disk: verify and finalize now. Keep the offer
+        // registered until finalize succeeds so a fallback chunk request can
+        // still be accepted if partial state turned out corrupt.
+        let done = PartialState::open(partial_dir, &manifest.root).and_then(|ps| {
+            ps.finalize(
+                downloads_dir,
+                &manifest.name,
+                manifest.size,
+                &manifest.root,
+            )
+        });
         match done {
             Ok(path) => {
+                inner.lock().await.pending_offers.remove(&xid);
                 let _ = outbox
                     .send(ControlFrame::AcceptFile { xid, need: vec![] })
                     .await;
@@ -2208,5 +2311,35 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn sanitize_filename_rejects_traversal_and_control_chars() {
+        assert_eq!(sanitize_filename("../evil.txt").unwrap(), "evil.txt");
+        assert_eq!(sanitize_filename("dir\\sub\\report.pdf ").unwrap(), "report.pdf");
+        assert!(sanitize_filename(".hidden").is_err());
+        assert!(sanitize_filename("foo:stream").is_err());
+        assert!(sanitize_filename("bad\0name.txt").is_err());
+        assert!(sanitize_filename("CON.txt").is_err());
+        assert!(sanitize_filename("bad<name>.txt").is_err());
+        assert!(sanitize_filename("...").is_err());
+    }
+
+    #[test]
+    fn partial_finalize_rejects_mismatched_root() {
+        let dir = scratch("finalize-root");
+        let downloads = dir.join("dl");
+        let root = [0xAA; 32];
+        let mut ps = PartialState::open(&dir, &root).unwrap();
+        ps.store_chunk(0, CHUNK_SIZE, b"tampered").unwrap();
+        let data_path = ps.data_path.clone();
+        let sidecar_path = ps.sidecar_path.clone();
+        let err = ps
+            .finalize(&downloads, "bad.bin", 8, &[0xBB; 32])
+            .unwrap_err();
+        assert!(err.to_string().contains("root mismatch"), "{err}");
+        assert!(!data_path.exists());
+        assert!(!sidecar_path.exists());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

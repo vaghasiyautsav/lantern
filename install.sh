@@ -65,6 +65,8 @@ fi
 
 # 3. Build --------------------------------------------------------------------
 cd "$(dirname "$0")"
+VERSION=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+[ -n "$VERSION" ] || { echo "could not read version from Cargo.toml" >&2; exit 1; }
 bold "Step 3: building Lantern (first build takes a few minutes)…"
 cargo build --release -p lantern-gui -p lantern-cli
 if [ "${BUILD_GTK:-0}" = "1" ]; then
@@ -250,8 +252,8 @@ LAUNCH
   <key>CFBundleName</key><string>Lantern</string>
   <key>CFBundleDisplayName</key><string>Lantern</string>
   <key>CFBundleIdentifier</key><string>local.lantern.gui</string>
-  <key>CFBundleVersion</key><string>0.2.4</string>
-  <key>CFBundleShortVersionString</key><string>0.2.4</string>
+  <key>CFBundleVersion</key><string>${VERSION}</string>
+  <key>CFBundleShortVersionString</key><string>${VERSION}</string>
   <key>CFBundleExecutable</key><string>${EXECUTABLE}</string>
   <key>CFBundleIconFile</key><string>Lantern</string>
   <key>CFBundlePackageType</key><string>APPL</string>
@@ -287,10 +289,12 @@ echo
 bold "Done."
 if [ "$(uname)" = "Darwin" ]; then
     echo "  • Double-click  Lantern  in ${APP%/Lantern.app}  (or ⌘-Space and type Lantern)"
+elif [ "${BUILD_GTK:-0}" = "1" ]; then
+    echo "  • Launch Lantern from your app menu, or run: ~/.lantern/bin/lantern-gtk"
 else
     echo "  • Run: ~/.lantern/bin/lantern-gui   then open http://localhost:3999"
+    echo "  • The window opens at http://localhost:3999 — only this machine can reach it."
 fi
-echo "  • The window opens at http://localhost:3999 — only this machine can reach it."
 echo "  • Other machines running Lantern on this network appear automatically."
 echo
 echo "Try it right now with a second instance on this Mac:"

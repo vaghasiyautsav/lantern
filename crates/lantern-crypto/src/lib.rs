@@ -72,25 +72,27 @@ pub fn fingerprint_of(public_key: &[u8; 32]) -> [u8; 32] {
     *blake3::hash(public_key).as_bytes()
 }
 
-/// Render a fingerprint as 8 safety words (88 bits of the digest).
+/// Render a fingerprint as 8 safety words (80 bits of the digest).
 ///
-/// Words alternate between two halves of the list by position — PGP Word
-/// List style — so transposing two adjacent words yields an invalid
-/// sequence rather than a plausible one.
+/// Words alternate between two disjoint halves of the list by position —
+/// PGP Word List style — so transposing two adjacent words yields an invalid
+/// sequence rather than a plausible one. 1024 words per half = 10 bits per
+/// word × 8 words = 80 bits, read contiguously from `fp[..10]`.
 pub fn safety_words(fp: &[u8; 32]) -> Vec<&'static str> {
-    // 8 words × 11 bits = 88 bits from the front of the digest.
+    // 8 words × 10 bits = 80 bits from the front of the digest, zero discarded.
     let mut bits: u128 = 0;
-    for b in &fp[..11] {
+    for b in &fp[..10] {
         bits = (bits << 8) | *b as u128;
     }
+    let list = wordlist();
     let mut words = Vec::with_capacity(8);
     for i in 0..8 {
-        let shift = 88 - 11 * (i + 1);
-        let idx = ((bits >> shift) & 0x7FF) as usize; // 11 bits → 0..2047
+        let shift = 80 - 10 * (i + 1);
+        let offset = ((bits >> shift) & 0x3FF) as usize; // 10 bits → 0..1023
         // Alternate halves: even positions draw from 0..1024, odd from 1024..2048.
         // (PGP Word List's anti-transposition property.)
-        let idx = if i % 2 == 0 { idx % 1024 } else { 1024 + (idx % 1024) };
-        words.push(wordlist()[idx].as_str());
+        let idx = if i % 2 == 0 { offset } else { 1024 + offset };
+        words.push(list[idx].as_str());
     }
     words
 }
@@ -99,25 +101,40 @@ pub fn short_hex(fp: &[u8; 32]) -> String {
     hex::encode(&fp[..8])
 }
 
-/// 2048-word list. Placeholder generated procedurally for the prototype —
-/// a curated list (distinct sounds, no near-homophones) replaces this
-/// before any real use. Deterministic, so fingerprints are stable.
-fn wordlist() -> &'static Vec<String> {
+/// 2048-token list (two disjoint 1024-token halves).
+///
+/// Prototype placeholder generated procedurally so no large external
+/// dictionary is vendored yet: even positions (0..1024) begin with
+/// `b/d/f/g/k/l/m/n` and odd positions (1024..2048) begin with
+/// `p/r/s/t/v/w/y/z`, so adjacent-word transposition is immediately audible.
+/// Replace with an audited natural-language phonetic wordlist (2 × 1024
+/// distinct words, or 2 × 2048 for 88 bits) before general release.
+fn wordlist() -> &'static [String] {
     use std::sync::OnceLock;
     static WORDS: OnceLock<Vec<String>> = OnceLock::new();
     WORDS.get_or_init(|| {
-        let consonants = ["b", "d", "f", "g", "k", "l", "m", "n", "p", "r", "s", "t"];
+        let even_onsets = ["b", "d", "f", "g", "k", "l", "m", "n"];
+        let odd_onsets = ["p", "r", "s", "t", "v", "w", "y", "z"];
         let vowels = ["a", "e", "i", "o"];
+        let medials_even = ["b", "d", "f", "g", "k", "l", "m", "n"];
+        let medials_odd = ["k", "l", "m", "n", "p", "r", "s", "t"];
         let mut out = Vec::with_capacity(2048);
-        // 12 × 4 × 12 × 4 = 2304 CVCV combinations; take the first 2048.
-        'outer: for c1 in consonants {
+        // Half 0 (0..1024): 8 × 4 × 8 × 4 = 1024 tokens.
+        for c1 in even_onsets {
             for v1 in vowels {
-                for c2 in consonants {
+                for c2 in medials_even {
                     for v2 in vowels {
                         out.push(format!("{c1}{v1}{c2}{v2}"));
-                        if out.len() == 2048 {
-                            break 'outer;
-                        }
+                    }
+                }
+            }
+        }
+        // Half 1 (1024..2048): 8 × 4 × 8 × 4 = 1024 tokens.
+        for c1 in odd_onsets {
+            for v1 in vowels {
+                for c2 in medials_odd {
+                    for v2 in vowels {
+                        out.push(format!("{c1}{v1}{c2}{v2}"));
                     }
                 }
             }
@@ -129,6 +146,7 @@ fn wordlist() -> &'static Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn identity_round_trip(){
@@ -154,5 +172,33 @@ mod tests {
         let w1 = safety_words(&fingerprint_of(&[1u8; 32]));
         let w2 = safety_words(&fingerprint_of(&[2u8; 32]));
         assert_ne!(w1, w2);
+    }
+
+    #[test]
+    fn every_bit_of_80_bit_prefix_changes_words() {
+        let base = [0u8; 32];
+        let base_words = safety_words(&base);
+        for byte in 0..10 {
+            for bit in 0..8 {
+                let mut mutated = base;
+                mutated[byte] ^= 1 << bit;
+                assert_ne!(
+                    safety_words(&mutated),
+                    base_words,
+                    "bit {bit} of byte {byte} must not be discarded"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wordlist_has_2048_unique_words_and_disjoint_halves() {
+        let list = wordlist();
+        assert_eq!(list.len(), 2048);
+        let unique: HashSet<&str> = list.iter().map(|s| s.as_str()).collect();
+        assert_eq!(unique.len(), 2048);
+        let even: HashSet<&str> = list[..1024].iter().map(|s| s.as_str()).collect();
+        let odd: HashSet<&str> = list[1024..].iter().map(|s| s.as_str()).collect();
+        assert!(even.is_disjoint(&odd));
     }
 }

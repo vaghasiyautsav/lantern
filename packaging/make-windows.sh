@@ -19,7 +19,7 @@
 #   macOS:  brew install mingw-w64
 #   Ubuntu: sudo apt-get install -y mingw-w64
 #
-# CI (.github/workflows/build.yml) also produces this on windows-latest, built
+# CI (.github/workflows/ci.yml) also produces this on windows-latest, built
 # natively. Prefer that for anything you hand to someone else; this script is
 # for a quick local .exe.
 set -e

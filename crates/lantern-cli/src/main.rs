@@ -124,7 +124,7 @@ async fn main() -> anyhow::Result<()> {
                     if script {
                         println!("EVENT msg {mid} {peer_name} {text}");
                     } else if sealed {
-                        println!("{peer_name}: [sealed message — open in a GUI shell]");
+                        println!("{peer_name}: [sealed message — /open {mid} to read]");
                     } else {
                         println!("{peer_name}: {text}");
                     }
@@ -250,10 +250,15 @@ async fn main() -> anyhow::Result<()> {
         }
         if let Some(rest) = line.strip_prefix("/msg ").or_else(|| line.strip_prefix("/seal ")) {
             let sealed = line.starts_with("/seal ");
-            let Some((target, text)) = rest.split_once(' ') else {
+            let Some((target, text)) = rest.trim_start().split_once(' ') else {
                 println!("usage: /msg <name-prefix|@group> <text>  ·  /seal <name-prefix> <text>");
                 continue;
             };
+            let text = text.trim_start();
+            if text.is_empty() {
+                println!("usage: /msg <name-prefix|@group> <text>  ·  /seal <name-prefix> <text>");
+                continue;
+            }
             // "@builders hello" fans one line out to everyone announcing
             // that group label.
             if let Some(group) = target.strip_prefix('@') {
@@ -414,11 +419,45 @@ async fn main() -> anyhow::Result<()> {
         } else if line == "/whoami" {
             println!("{} · {}", args.name, hex::encode(core.identity_id()));
             println!("safety words: {}", core.fingerprint_words().join(" · "));
+        } else if let Some(rest) = line.strip_prefix("/presence ") {
+            let mut parts = rest.trim().splitn(2, ' ');
+            let mode = parts.next().unwrap_or("");
+            let status = parts.next().unwrap_or("").trim();
+            let state = match mode {
+                "active" | "available" => Some(lantern_core::Presence::Active),
+                "away" => Some(lantern_core::Presence::Away),
+                "dnd" => Some(lantern_core::Presence::Dnd),
+                "invisible" => Some(lantern_core::Presence::Invisible),
+                _ => None,
+            };
+            if let Some(state) = state {
+                core.set_presence(state, status).await;
+                println!("✓ presence set to {mode}");
+            } else {
+                println!("usage: /presence <active|away|dnd|invisible> [status]");
+            }
+        } else if let Some(raw_mid) = line.strip_prefix("/open ") {
+            let Ok(mid) = lantern_core::Uuid::parse_str(raw_mid.trim()) else {
+                println!("usage: /open <message-uuid>");
+                continue;
+            };
+            core.open_message(mid).await;
+            let found = core.peers().await.into_iter().find_map(|p| {
+                core.history(&p.id, 200)
+                    .into_iter()
+                    .find(|m| m.mid == mid)
+                    .map(|m| (p.name, m.text))
+            });
+            match found {
+                Some((who, body)) => println!("🔓 {who}: {body}"),
+                None => println!("✓ opened {mid}"),
+            }
         } else if line == "/quit" {
             break;
         } else {
             println!(
-                "commands: /peers · /msg <name> <text> · /send <name> <path> · \
+                "commands: /peers · /msg <name|@group> <text> · /seal <name> <text> · \
+                 /open <mid> · /send <name> <path> · /presence <state> [status] · \
                  /verify <name> · /trust <name> · /clear <name> · /refresh · \
                  /whoami · /version · /update [now] · /quit"
             );

@@ -15,7 +15,7 @@ pub enum StoreError {
     Sqlite(#[from] rusqlite::Error),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredMessage {
     pub mid: Uuid,
     pub peer_id: [u8; 32],
@@ -242,20 +242,21 @@ impl Store {
         Ok(rows.filter_map(Result::ok).collect())
     }
 
-    /// Break a seal. Returns the peer it came from if the message existed
-    /// and was still sealed — the cue to tell the sender it was opened.
+    /// Break a seal on a received message. Returns the peer it came from if
+    /// the message existed and was still sealed — the cue to tell the sender it
+    /// was opened.
     pub fn open_message(&self, mid: &Uuid) -> Result<Option<[u8; 32]>, StoreError> {
         let peer: Option<Vec<u8>> = self
             .conn
             .query_row(
-                "SELECT peer_id FROM messages WHERE mid = ?1 AND sealed = 1",
+                "SELECT peer_id FROM messages WHERE mid = ?1 AND sealed = 1 AND outgoing = 0",
                 params![mid.as_bytes().as_slice()],
                 |r| r.get(0),
             )
             .ok();
         if peer.is_some() {
             self.conn.execute(
-                "UPDATE messages SET sealed = 0 WHERE mid = ?1",
+                "UPDATE messages SET sealed = 0 WHERE mid = ?1 AND outgoing = 0",
                 params![mid.as_bytes().as_slice()],
             )?;
         }

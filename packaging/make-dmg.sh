@@ -11,6 +11,9 @@
 set -e
 cd "$(dirname "$0")/.."
 
+VERSION=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+[ -n "$VERSION" ] || { echo "could not read version from Cargo.toml" >&2; exit 1; }
+
 if [ "$(uname)" != "Darwin" ]; then
     echo "This script needs macOS (hdiutil, swiftc)."; exit 1
 fi
@@ -51,7 +54,7 @@ exec "$HERE/MacOS/LanternShell"
 BOOT
 chmod +x "$APP/Contents/MacOS/Lantern"
 
-cat > "$APP/Contents/Info.plist" <<'PLIST'
+cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -59,8 +62,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>Lantern</string>
   <key>CFBundleDisplayName</key><string>Lantern</string>
   <key>CFBundleIdentifier</key><string>local.lantern.gui</string>
-  <key>CFBundleVersion</key><string>0.2.4</string>
-  <key>CFBundleShortVersionString</key><string>0.2.4</string>
+  <key>CFBundleVersion</key><string>${VERSION}</string>
+  <key>CFBundleShortVersionString</key><string>${VERSION}</string>
   <key>CFBundleExecutable</key><string>Lantern</string>
   <key>CFBundleIconFile</key><string>Lantern</string>
   <key>CFBundlePackageType</key><string>APPL</string>

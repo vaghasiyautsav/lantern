@@ -51,6 +51,8 @@ struct PeerRow {
     group: String,
 }
 
+type RosterSig = Vec<([u8; 32], bool, u8, bool, u32, String, String, String)>;
+
 #[derive(Default)]
 struct UiState {
     peers: Vec<PeerRow>,
@@ -60,8 +62,28 @@ struct UiState {
     /// Unread arrivals per peer. Incremented when something lands for a
     /// peer that is not on screen; cleared when that peer is selected.
     unread: HashMap<[u8; 32], u32>,
-    /// While non-empty, the sidebar shows these matches instead of peers.
+    /// Trimmed search query when searching; drives sidebar mode even on 0 hits.
+    search_query: String,
+    /// While `search_query` is non-empty, the sidebar shows these matches.
     search_results: Vec<lantern_core::StoredMessage>,
+    /// Row index -> peer id while in search mode (`None` for headings/empty state).
+    search_picks: Vec<Option<[u8; 32]>>,
+    /// Silences desktop notifications and announces DND presence.
+    dnd: bool,
+    /// Last rendered roster snapshot so idle 30s polls don't churn widgets.
+    last_roster_sig: Option<RosterSig>,
+    /// Delivery/opened tick labels keyed by message UUID.
+    msg_ticks: HashMap<lantern_core::Uuid, gtk::Label>,
+    /// Delivery (1) or opened (2) acks that arrived before send returned `mid`.
+    early_acks: HashMap<lantern_core::Uuid, u8>,
+    /// Cached histories per peer for instant 0ms conversation switching.
+    history_cache: HashMap<[u8; 32], Vec<lantern_core::StoredMessage>>,
+    /// Guard against out-of-order async history loads on rapid switching.
+    select_gen: u64,
+    /// Tracks consecutive-message runs `(outgoing, ts)` for tighter spacing.
+    last_sender: Option<(bool, u64)>,
+    /// Pending reply target `(mid, author, excerpt)`.
+    reply_to: Option<(lantern_core::Uuid, String, String)>,
 }
 
 fn main() -> glib::ExitCode {
@@ -351,10 +373,35 @@ const STYLE: &str = "
    stays reserved for the mark (brand guide §04). */
 .lantern-bubble {
     border-radius: 14px;
-    padding: 8px 12px;
+    padding: 6px 11px;
 }
 .lantern-bubble-in  { background-color: alpha(currentColor, 0.08); }
 .lantern-bubble-out { background-color: alpha(currentColor, 0.18); }
+.lantern-quote {
+    border-left: 3px solid @theme_selected_bg_color;
+    padding: 3px 8px;
+    margin-bottom: 2px;
+    background-color: alpha(currentColor, 0.05);
+    border-radius: 0 6px 6px 0;
+    font-size: 0.86em;
+}
+.lantern-reply-strip {
+    padding: 6px 12px;
+    background-color: alpha(currentColor, 0.05);
+    border-top: 1px solid alpha(currentColor, 0.12);
+}
+.lantern-offline-note {
+    padding: 6px 12px;
+    background-color: alpha(currentColor, 0.05);
+    border-bottom: 1px solid alpha(currentColor, 0.10);
+    font-size: 0.88em;
+}
+.lantern-reply-btn {
+    min-width: 20px;
+    min-height: 20px;
+    padding: 0 4px;
+    font-size: 0.85em;
+}
 .lantern-filecard {
     border-radius: 10px;
     padding: 10px;
@@ -423,8 +470,7 @@ fn build_ui(
         .build();
 
     let header = gtk::HeaderBar::new();
-    let me_words =
-        lantern_core::safety_words(&lantern_crypto_fingerprint(&backend.core)).join(" · ");
+    let me_words = backend.core.fingerprint_words().join(" · ");
     let subtitle = gtk::Label::new(Some("🔒 encrypted · LAN only"));
     subtitle.add_css_class("dim-label");
     subtitle.set_tooltip_text(Some(&format!("Your safety words: {me_words}")));
@@ -440,24 +486,61 @@ fn build_ui(
     update_btn.set_tooltip_text(Some("Check for updates"));
     header.pack_start(&update_btn);
 
-    // ponytail: presence state only; the free-text status line the wire
-    // already carries gets an input when someone asks for it.
     let away_btn = gtk::ToggleButton::new();
     away_btn.set_icon_name("alarm-symbolic");
     away_btn.set_tooltip_text(Some("Away — tell the network you're not looking"));
     header.pack_start(&away_btn);
+
+    let dnd_btn = gtk::ToggleButton::new();
+    dnd_btn.set_icon_name("notifications-disabled-symbolic");
+    dnd_btn.set_tooltip_text(Some("Do Not Disturb — silence popups and tell the network"));
+    header.pack_start(&dnd_btn);
+
     {
         let backend = Rc::clone(&backend);
+        let state = Rc::clone(&state);
+        let dnd_btn = dnd_btn.clone();
         away_btn.connect_toggled(move |b| {
-            let state = if b.is_active() {
-                lantern_core::Presence::Away
+            if b.is_active() {
+                if dnd_btn.is_active() {
+                    dnd_btn.set_active(false);
+                }
+                state.borrow_mut().dnd = false;
+                let core = Arc::clone(&backend.core);
+                backend.rt.spawn(async move {
+                    core.set_presence(lantern_core::Presence::Away, "").await;
+                });
+            } else if !dnd_btn.is_active() {
+                let core = Arc::clone(&backend.core);
+                backend.rt.spawn(async move {
+                    core.set_presence(lantern_core::Presence::Active, "").await;
+                });
+            }
+        });
+    }
+    {
+        let backend = Rc::clone(&backend);
+        let state = Rc::clone(&state);
+        let away_btn = away_btn.clone();
+        dnd_btn.connect_toggled(move |b| {
+            if b.is_active() {
+                if away_btn.is_active() {
+                    away_btn.set_active(false);
+                }
+                state.borrow_mut().dnd = true;
+                let core = Arc::clone(&backend.core);
+                backend.rt.spawn(async move {
+                    core.set_presence(lantern_core::Presence::Dnd, "").await;
+                });
             } else {
-                lantern_core::Presence::Active
-            };
-            let core = Arc::clone(&backend.core);
-            backend.rt.spawn(async move {
-                core.set_presence(state, "").await;
-            });
+                state.borrow_mut().dnd = false;
+                if !away_btn.is_active() {
+                    let core = Arc::clone(&backend.core);
+                    backend.rt.spawn(async move {
+                        core.set_presence(lantern_core::Presence::Active, "").await;
+                    });
+                }
+            }
         });
     }
 
@@ -556,6 +639,15 @@ fn build_ui(
     banner.set_visible(false);
     right.append(&banner);
 
+    // Offline notice when selected peer has stopped beaconing.
+    let offline_note = gtk::Label::new(None);
+    offline_note.add_css_class("lantern-offline-note");
+    offline_note.add_css_class("dim-label");
+    offline_note.set_xalign(0.0);
+    offline_note.set_wrap(true);
+    offline_note.set_visible(false);
+    right.append(&offline_note);
+
     // Messages. A plain Box, not a ListBox — bubbles align themselves and
     // rows are not selectable.
     let msg_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
@@ -610,6 +702,20 @@ fn build_ui(
     stack_overlay.add_overlay(&drop_hint);
     stack_overlay.set_vexpand(true);
     right.append(&stack_overlay);
+
+    let reply_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    reply_bar.add_css_class("lantern-reply-strip");
+    reply_bar.set_visible(false);
+    let reply_lbl = gtk::Label::new(None);
+    reply_lbl.set_hexpand(true);
+    reply_lbl.set_xalign(0.0);
+    reply_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let reply_cancel = gtk::Button::from_icon_name("window-close-symbolic");
+    reply_cancel.add_css_class("flat");
+    reply_cancel.set_tooltip_text(Some("Cancel reply (Esc)"));
+    reply_bar.append(&reply_lbl);
+    reply_bar.append(&reply_cancel);
+    right.append(&reply_bar);
 
     let composer = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     composer.set_margin_top(8);
@@ -686,6 +792,7 @@ fn build_ui(
     // visible height (`page-size`, the window resized) follows the end down
     // once that layout pass is done.
     let stick = Rc::new(std::cell::Cell::new(true));
+    let scroll_queued = Rc::new(std::cell::Cell::new(false));
     {
         let adj = msg_scroll.vadjustment();
         let s = Rc::clone(&stick);
@@ -694,13 +801,18 @@ fn build_ui(
         });
         let follow = {
             let s = Rc::clone(&stick);
+            let queued = Rc::clone(&scroll_queued);
             move |a: &gtk::Adjustment| {
-                if !s.get() {
+                if !s.get() || queued.replace(true) {
                     return;
                 }
-                // Notified mid-layout; move once it's done, not during it.
+                // Coalesce multi-pass layout growth into one idle scroll per frame.
                 let a = a.clone();
-                glib::idle_add_local_once(move || a.set_value(a.upper() - a.page_size()));
+                let q = Rc::clone(&queued);
+                glib::idle_add_local_once(move || {
+                    q.set(false);
+                    a.set_value(a.upper() - a.page_size());
+                });
             }
         };
         adj.connect_upper_notify(follow.clone());
@@ -716,40 +828,96 @@ fn build_ui(
         }
     };
 
-    // One chat row: avatar and bubble, mirrored for our own messages.
+    let set_reply = {
+        let state = Rc::clone(&state);
+        let reply_bar = reply_bar.clone();
+        let reply_lbl = reply_lbl.clone();
+        let entry = entry.clone();
+        move |target: Option<(lantern_core::Uuid, String, String)>| {
+            if let Some((mid, who, text)) = target {
+                let excerpt: String = text.chars().take(90).collect();
+                reply_lbl.set_text(&format!("Replying to {who}: {excerpt}"));
+                reply_bar.set_visible(true);
+                state.borrow_mut().reply_to = Some((mid, who, excerpt));
+                entry.grab_focus();
+            } else {
+                state.borrow_mut().reply_to = None;
+                reply_bar.set_visible(false);
+            }
+        }
+    };
+    {
+        let set_reply = set_reply.clone();
+        reply_cancel.connect_clicked(move |_| set_reply(None));
+    }
+
+    // One chat row: avatar and bubble, mirrored for our own messages, with
+    // WhatsApp-style grouping for consecutive messages within 5 minutes.
     let append_row = {
         let msg_box = msg_box.clone();
         let pin_to_bottom = pin_to_bottom.clone();
+        let state = Rc::clone(&state);
         move |outgoing: bool,
               sender: &str,
               key: &str,
               ts: u64,
-              delivered: Option<bool>,
-              body: &gtk::Widget| {
+              delivery: Option<u8>,
+              quote: Option<(&str, &str)>,
+              body: &gtk::Widget|
+              -> Option<gtk::Label> {
+            let same_run = {
+                let mut st = state.borrow_mut();
+                let same = st.last_sender.is_some_and(|(was_out, prev_ts)| {
+                    was_out == outgoing && ts.saturating_sub(prev_ts) <= 5 * 60 * 1000
+                });
+                st.last_sender = Some((outgoing, ts));
+                same
+            };
+
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            row.set_margin_top(4);
-            row.set_margin_bottom(4);
+            row.set_margin_top(if same_run { 1 } else { 6 });
+            row.set_margin_bottom(1);
 
-            let column = gtk::Box::new(gtk::Orientation::Vertical, 3);
+            let column = gtk::Box::new(gtk::Orientation::Vertical, 2);
 
-            // Meta line: who, when, and — for our own — whether it landed.
+            // Meta line: who (only when starting a run), time, and delivery state.
             let meta = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             meta.add_css_class("lantern-meta");
-            let who = gtk::Label::new(Some(sender));
-            who.add_css_class("caption-heading");
+            if !same_run {
+                let who = gtk::Label::new(Some(sender));
+                who.add_css_class("caption-heading");
+                meta.append(&who);
+            }
             let when = gtk::Label::new(Some(&fmt_time(ts)));
             when.add_css_class("dim-label");
-            meta.append(&who);
             meta.append(&when);
-            if let Some(delivered) = delivered {
-                let tick = gtk::Label::new(Some(if delivered { "✓✓" } else { "◷" }));
+            let tick_lbl = delivery.map(|d| {
+                let (txt, tip) = match d {
+                    2 => ("✓✓ opened", "Opened"),
+                    1 => ("✓✓", "Delivered"),
+                    _ => ("✓", "Sending…"),
+                };
+                let tick = gtk::Label::new(Some(txt));
                 tick.add_css_class("dim-label");
-                tick.set_tooltip_text(Some(if delivered {
-                    "Delivered"
-                } else {
-                    "Sending…"
-                }));
+                tick.set_tooltip_text(Some(tip));
                 meta.append(&tick);
+                tick
+            });
+
+            if let Some((q_who, q_text)) = quote {
+                let qbox = gtk::Box::new(gtk::Orientation::Vertical, 1);
+                qbox.add_css_class("lantern-quote");
+                let qw = gtk::Label::new(Some(q_who));
+                qw.add_css_class("caption-heading");
+                qw.set_halign(gtk::Align::Start);
+                let qt = gtk::Label::new(Some(q_text));
+                qt.add_css_class("dim-label");
+                qt.set_halign(gtk::Align::Start);
+                qt.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                qt.set_max_width_chars(38);
+                qbox.append(&qw);
+                qbox.append(&qt);
+                column.append(&qbox);
             }
 
             body.add_css_class("lantern-bubble");
@@ -759,6 +927,12 @@ fn build_ui(
                 "lantern-bubble-in"
             });
 
+            let spacer = || {
+                let s = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                s.set_size_request(30, 1);
+                s
+            };
+
             if outgoing {
                 meta.set_halign(gtk::Align::End);
                 body.set_halign(gtk::Align::End);
@@ -767,7 +941,11 @@ fn build_ui(
                 column.append(body);
                 row.set_halign(gtk::Align::End);
                 row.append(&column);
-                row.append(&avatar(sender, key, 30));
+                if same_run {
+                    row.append(&spacer());
+                } else {
+                    row.append(&avatar(sender, key, 30));
+                }
             } else {
                 meta.set_halign(gtk::Align::Start);
                 body.set_halign(gtk::Align::Start);
@@ -775,74 +953,103 @@ fn build_ui(
                 column.append(&meta);
                 column.append(body);
                 row.set_halign(gtk::Align::Start);
-                row.append(&avatar(sender, key, 30));
+                if same_run {
+                    row.append(&spacer());
+                } else {
+                    row.append(&avatar(sender, key, 30));
+                }
                 row.append(&column);
             }
 
             msg_box.append(&row);
 
-            // Our own rows always come into view. Anyone else's follow in
-            // only if the view was already at the end — `stick` knows, and
-            // the adjustment handlers above do the following once the row
-            // has a height. Someone reading back through history stays put.
             if outgoing {
                 pin_to_bottom();
             }
+            tick_lbl
         }
     };
 
     let append_text = {
         let append_row = append_row.clone();
         let backend = Rc::clone(&backend);
+        let state = Rc::clone(&state);
         let flash = flash.clone();
+        let set_reply = set_reply.clone();
         move |outgoing: bool,
               sender: &str,
               key: &str,
               ts: u64,
-              delivered: Option<bool>,
+              delivery: Option<u8>,
               text: &str,
-              mid: Option<lantern_core::Uuid>| {
+              mid: Option<lantern_core::Uuid>,
+              quote: Option<(&str, &str)>|
+              -> Option<gtk::Label> {
             let lbl = gtk::Label::new(Some(text));
             lbl.set_wrap(true);
             lbl.set_selectable(true);
             lbl.set_xalign(0.0);
-            // Keep a long message from stretching edge to edge; a bubble that
-            // spans the whole window reads as a wall, not a message.
             lbl.set_max_width_chars(46);
-            // Delete rides the label's own right-click menu (beside Copy and
-            // Select All) rather than a second menu fighting it for the
-            // click. The wording says where the deletion reaches: Wisp has
-            // no delete-for-everyone, so the other side keeps their copy.
             if let Some(mid) = mid {
                 let group = gio::SimpleActionGroup::new();
+                let reply = gio::SimpleAction::new("reply", None);
+                {
+                    let set_reply = set_reply.clone();
+                    let who = sender.to_string();
+                    let body = text.to_string();
+                    reply.connect_activate(move |_, _| {
+                        set_reply(Some((mid, who.clone(), body.clone())));
+                    });
+                }
                 let delete = gio::SimpleAction::new("delete", None);
                 let backend = Rc::clone(&backend);
+                let state = Rc::clone(&state);
                 let flash = flash.clone();
                 let weak = lbl.downgrade();
                 delete.connect_activate(move |_, _| {
-                    backend.core.delete_message(&mid);
-                    // label → column → row → the message list
                     if let Some(row) = weak.upgrade().and_then(|l| l.parent()).and_then(|c| c.parent()) {
                         if let Some(list) = row.parent().and_then(|p| p.downcast::<gtk::Box>().ok()) {
                             list.remove(&row);
                         }
                     }
+                    let sel = state.borrow().selected;
+                    if let Some(peer) = sel {
+                        if let Some(cached) = state.borrow_mut().history_cache.get_mut(&peer) {
+                            cached.retain(|m| m.mid != mid);
+                        }
+                    }
+                    let core = Arc::clone(&backend.core);
+                    backend.rt.spawn(async move {
+                        core.delete_message(&mid);
+                    });
                     flash("Deleted from this machine. The other side keeps their copy.");
                 });
+                group.add_action(&reply);
                 group.add_action(&delete);
                 lbl.insert_action_group("msg", Some(&group));
                 let menu = gio::Menu::new();
+                menu.append(Some("Reply"), Some("msg.reply"));
                 menu.append(Some("Delete from This Machine"), Some("msg.delete"));
                 lbl.set_extra_menu(Some(&menu));
             }
-            append_row(
+            let tick = append_row(
                 outgoing,
                 sender,
                 key,
                 ts,
-                delivered,
+                delivery,
+                quote,
                 lbl.upcast_ref::<gtk::Widget>(),
             );
+            if let (Some(mid), Some(tick_lbl)) = (mid, tick.as_ref()) {
+                let mut st = state.borrow_mut();
+                if let Some(ack) = st.early_acks.remove(&mid) {
+                    tick_lbl.set_text(if ack >= 2 { "✓✓ opened" } else { "✓✓" });
+                    tick_lbl.set_tooltip_text(Some(if ack >= 2 { "Opened" } else { "Delivered" }));
+                }
+                st.msg_ticks.insert(mid, tick_lbl.clone());
+            }
+            tick
         }
     };
 
@@ -873,7 +1080,7 @@ fn build_ui(
                 b.set_label(&text);
                 b.set_sensitive(false);
             });
-            append_row(false, sender, key, ts, None, btn.upcast_ref::<gtk::Widget>());
+            append_row(false, sender, key, ts, None, None, btn.upcast_ref::<gtk::Widget>());
         }
     };
 
@@ -892,7 +1099,7 @@ fn build_ui(
                 let _ = gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>);
             });
             pic.add_controller(click);
-            append_row(outgoing, sender, key, ts, None, pic.upcast_ref::<gtk::Widget>());
+            append_row(outgoing, sender, key, ts, None, None, pic.upcast_ref::<gtk::Widget>());
         }
     };
 
@@ -937,6 +1144,7 @@ fn build_ui(
                 sender,
                 key,
                 ts,
+                None,
                 None,
                 card.upcast_ref::<gtk::Widget>(),
             );
@@ -997,7 +1205,34 @@ fn build_ui(
         let ph_again = ph_again.clone();
         let row_drop = Rc::clone(&row_drop);
         move || {
-            let st = state.borrow();
+            let mut st = state.borrow_mut();
+            // Skip widget rebuilds during 30s polls when nothing visible changed.
+            if st.search_query.is_empty() {
+                let sig: RosterSig = st
+                    .peers
+                    .iter()
+                    .map(|p| {
+                        let unread = st.unread.get(&p.id).copied().unwrap_or(0);
+                        let ver = backend.core.is_verified(&p.id);
+                        (
+                            p.id,
+                            p.online,
+                            p.state as u8,
+                            ver,
+                            unread,
+                            p.name.clone(),
+                            p.host.clone(),
+                            p.group.clone(),
+                        )
+                    })
+                    .collect();
+                if st.last_roster_sig.as_ref() == Some(&sig) {
+                    return;
+                }
+                st.last_roster_sig = Some(sig);
+            } else {
+                st.last_roster_sig = None;
+            }
             while let Some(child) = peer_list.first_child() {
                 peer_list.remove(&child);
             }
@@ -1017,8 +1252,58 @@ fn build_ui(
                 );
             }
             ph_again.set_visible(st.peers.is_empty());
-            if !st.search_results.is_empty() {
+            if !st.search_query.is_empty() {
                 empty_label.set_visible(false);
+                st.search_picks.clear();
+                let q_low = st.search_query.to_lowercase();
+                let matched_peers: Vec<PeerRow> = st
+                    .peers
+                    .iter()
+                    .filter(|p| {
+                        p.name.to_lowercase().contains(&q_low)
+                            || p.host.to_lowercase().contains(&q_low)
+                            || p.group.to_lowercase().contains(&q_low)
+                    })
+                    .cloned()
+                    .collect();
+                let mut picks: Vec<Option<[u8; 32]>> = Vec::new();
+                if matched_peers.is_empty() && st.search_results.is_empty() {
+                    let none = gtk::Label::new(Some(&format!(
+                        "No chats or messages match “{}”.",
+                        st.search_query
+                    )));
+                    none.add_css_class("dim-label");
+                    none.set_margin_top(12);
+                    none.set_margin_start(10);
+                    none.set_margin_end(8);
+                    none.set_halign(gtk::Align::Start);
+                    none.set_wrap(true);
+                    peer_list.append(&none);
+                    picks.push(None);
+                    st.search_picks = picks;
+                    return;
+                }
+                for p in matched_peers {
+                    let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+                    row.set_margin_top(6);
+                    row.set_margin_bottom(6);
+                    row.set_margin_start(10);
+                    row.set_margin_end(8);
+                    row.append(&avatar(&p.name, &hex::encode(p.id), 32));
+                    let v = gtk::Box::new(gtk::Orientation::Vertical, 1);
+                    let n = gtk::Label::new(Some(&p.name));
+                    n.add_css_class("lantern-peer-name");
+                    n.set_halign(gtk::Align::Start);
+                    let h = gtk::Label::new(Some(&p.host));
+                    h.add_css_class("dim-label");
+                    h.add_css_class("lantern-peer-sub");
+                    h.set_halign(gtk::Align::Start);
+                    v.append(&n);
+                    v.append(&h);
+                    row.append(&v);
+                    peer_list.append(&row);
+                    picks.push(Some(p.id));
+                }
                 for m in &st.search_results {
                     let who = st
                         .peers
@@ -1052,7 +1337,9 @@ fn build_ui(
                     row.append(&head);
                     row.append(&body);
                     peer_list.append(&row);
+                    picks.push(Some(m.peer_id));
                 }
+                st.search_picks = picks;
                 return;
             }
             empty_label.set_visible(st.peers.is_empty());
@@ -1174,52 +1461,132 @@ fn build_ui(
         let stack = stack.clone();
         let entry = entry.clone();
         let clear_btn = clear_btn.clone();
+        let offline_note = offline_note.clone();
         let append_sealed = append_sealed.clone();
         let append_text = append_text.clone();
         let refresh_peers = refresh_peers.clone();
         let pin_to_bottom = pin_to_bottom.clone();
         let search_entry = search_entry.clone();
+        let set_reply = set_reply.clone();
+
+        let render_history = {
+            let state = Rc::clone(&state);
+            let backend = Rc::clone(&backend);
+            let msg_box = msg_box.clone();
+            let append_sealed = append_sealed.clone();
+            let append_text = append_text.clone();
+            let pin_to_bottom = pin_to_bottom.clone();
+            move |peer_id: [u8; 32], peer_name: &str, msgs: &[lantern_core::StoredMessage]| {
+                {
+                    let mut st = state.borrow_mut();
+                    st.msg_ticks.clear();
+                    st.file_rows.clear();
+                    st.last_sender = None;
+                }
+                while let Some(child) = msg_box.first_child() {
+                    msg_box.remove(&child);
+                }
+                let by_id: HashMap<lantern_core::Uuid, &lantern_core::StoredMessage> =
+                    msgs.iter().map(|m| (m.mid, m)).collect();
+                let peer_hex = hex::encode(peer_id);
+                for m in msgs {
+                    let quote_owned = m.reply_to.and_then(|rid| by_id.get(&rid)).map(|orig| {
+                        let qwho = if orig.outgoing {
+                            backend.my_name.clone()
+                        } else {
+                            peer_name.to_string()
+                        };
+                        let qbody = if orig.sealed && !orig.outgoing {
+                            "🔒 Sealed message".to_string()
+                        } else {
+                            orig.text.chars().take(90).collect()
+                        };
+                        (qwho, qbody)
+                    });
+                    let quote_ref = quote_owned
+                        .as_ref()
+                        .map(|(w, b)| (w.as_str(), b.as_str()));
+                    if m.outgoing {
+                        append_text(
+                            true,
+                            &backend.my_name,
+                            "me-self",
+                            m.ts,
+                            Some(m.state),
+                            &m.text,
+                            Some(m.mid),
+                            quote_ref,
+                        );
+                    } else if m.sealed {
+                        append_sealed(peer_name, &peer_hex, m.ts, m.mid, peer_id);
+                    } else {
+                        append_text(
+                            false,
+                            peer_name,
+                            &peer_hex,
+                            m.ts,
+                            None,
+                            &m.text,
+                            Some(m.mid),
+                            quote_ref,
+                        );
+                    }
+                }
+                pin_to_bottom();
+            }
+        };
+
         peer_list.connect_row_selected(move |_, row| {
             let Some(row) = row else { return };
             let idx = row.index();
             let peer = {
-                let st = state.borrow();
-                if let Some(m) = st.search_results.get(idx as usize) {
-                    // A search hit: open that conversation. Clearing the
-                    // entry restores the roster (and re-enters here via the
-                    // reselect in refresh_peers).
-                    // ponytail: opens the conversation, does not scroll to
-                    // the matched message; add anchors when someone misses it.
-                    let target = st.peers.iter().find(|p| p.id == m.peer_id).cloned();
-                    drop(st);
-                    state.borrow_mut().search_results.clear();
-                    search_entry.set_text("");
-                    target
+                let mut st = state.borrow_mut();
+                if !st.search_query.is_empty() {
+                    if let Some(Some(pid)) = st.search_picks.get(idx as usize).copied() {
+                        let target = st.peers.iter().find(|p| p.id == pid).cloned();
+                        st.search_results.clear();
+                        st.search_query.clear();
+                        st.search_picks.clear();
+                        st.last_roster_sig = None;
+                        drop(st);
+                        search_entry.set_text("");
+                        target
+                    } else {
+                        None
+                    }
                 } else {
                     st.peers.get(idx as usize).cloned()
                 }
             };
             let Some(peer) = peer else { return };
-            // refresh_peers() restores this selection after every rebuild.
-            // Without this guard each beacon would reload the same history,
-            // flickering the conversation and resetting the scroll.
             let already_open = state.borrow().selected == Some(peer.id);
             if already_open {
                 return;
             }
-            {
+            set_reply(None);
+            let (cached, my_gen) = {
                 let mut st = state.borrow_mut();
                 st.selected = Some(peer.id);
                 st.unread.remove(&peer.id);
                 st.file_rows.clear();
-            }
-            backend.core.mark_read(&peer.id);
-            // Clear the badge on the next loop turn — refresh_peers() rebuilds
-            // the very ListBox currently emitting this signal.
+                st.msg_ticks.clear();
+                st.last_sender = None;
+                st.select_gen = st.select_gen.wrapping_add(1);
+                (st.history_cache.get(&peer.id).cloned(), st.select_gen)
+            };
             glib::idle_add_local_once(refresh_peers.clone());
 
             conv_title.set_text(&peer.name);
             conv_sub.set_text(&format!("{} · {}", peer.host, peer.addr));
+            if peer.online {
+                offline_note.set_visible(false);
+            } else {
+                offline_note.set_text(&format!(
+                    "{} is offline — messages queue and deliver automatically when they reconnect.",
+                    peer.name
+                ));
+                offline_note.set_visible(true);
+            }
             while let Some(c) = head_avatar.first_child() {
                 head_avatar.remove(&c);
             }
@@ -1233,38 +1600,40 @@ fn build_ui(
                 "Message {}…  (or drop files here)",
                 peer.name
             )));
-
-            while let Some(child) = msg_box.first_child() {
-                msg_box.remove(&child);
-            }
             stack.set_visible_child_name("messages");
-            for m in backend.core.history(&peer.id, 200) {
-                if m.outgoing {
-                    append_text(
-                        true,
-                        &backend.my_name,
-                        "me-self",
-                        m.ts,
-                        Some(m.state >= 1),
-                        &m.text,
-                        Some(m.mid),
-                    );
-                } else if m.sealed {
-                    append_sealed(&peer.name, &hex::encode(peer.id), m.ts, m.mid, peer.id);
-                } else {
-                    append_text(
-                        false,
-                        &peer.name,
-                        &hex::encode(peer.id),
-                        m.ts,
-                        None,
-                        &m.text,
-                        Some(m.mid),
-                    );
+
+            if let Some(ref msgs) = cached {
+                render_history(peer.id, &peer.name, msgs);
+            } else {
+                while let Some(child) = msg_box.first_child() {
+                    msg_box.remove(&child);
                 }
             }
-            // Open a conversation at its newest message, not its oldest.
-            pin_to_bottom();
+
+            let core = Arc::clone(&backend.core);
+            let (tx, rx) = async_channel::bounded::<Vec<lantern_core::StoredMessage>>(1);
+            let pid = peer.id;
+            backend.rt.spawn(async move {
+                core.mark_read(&pid);
+                let _ = tx.send(core.history(&pid, 150)).await;
+            });
+            let state = Rc::clone(&state);
+            let render_history = render_history.clone();
+            let pname = peer.name.clone();
+            glib::MainContext::default().spawn_local(async move {
+                let Ok(fresh) = rx.recv().await else { return };
+                let changed = {
+                    let mut st = state.borrow_mut();
+                    let matches_cache = st.history_cache.get(&pid) == Some(&fresh);
+                    st.history_cache.insert(pid, fresh.clone());
+                    st.selected == Some(pid)
+                        && st.select_gen == my_gen
+                        && (cached.is_none() || !matches_cache)
+                };
+                if changed {
+                    render_history(pid, &pname, &fresh);
+                }
+            });
         });
     }
 
@@ -1284,6 +1653,7 @@ fn build_ui(
         let append_text = append_text.clone();
         let flash = flash.clone();
         let pin_to_bottom = pin_to_bottom.clone();
+        let set_reply = set_reply.clone();
         move || {
             let text = entry.text().to_string();
             let text = text.trim().to_string();
@@ -1293,37 +1663,69 @@ fn build_ui(
             let Some(peer) = state.borrow().selected else {
                 return;
             };
+            let reply = state.borrow_mut().reply_to.take();
+            set_reply(None);
             entry.set_text("");
             let sealed = seal_btn.is_active();
             seal_btn.set_active(false); // one seal per press, like ipmsg
             let now = glib::real_time() as u64 / 1000;
-            append_text(
+            let tick_lbl = append_text(
                 true,
                 &backend.my_name,
                 "me-self",
                 now,
-                Some(false),
+                Some(0),
                 &if sealed { format!("🔒 {text}") } else { text.clone() },
-                // The mid is only known once the send returns; the row gets
-                // its delete the next time this conversation is opened.
                 None,
+                reply.as_ref().map(|(_, who, ex)| (who.as_str(), ex.as_str())),
             );
-            // Sending always follows, even if we were reading history.
             pin_to_bottom();
             let core = Arc::clone(&backend.core);
-            let (tx, rx) = async_channel::bounded::<Option<String>>(1);
+            let reply_mid = reply.map(|(mid, _, _)| mid);
+            let (tx, rx) = async_channel::bounded::<Result<lantern_core::Uuid, String>>(1);
+            let text_for_cache = text.clone();
             backend.rt.spawn(async move {
                 let r = if sealed {
-                    core.send_sealed(peer, &text).await
+                    core.send_sealed_reply(peer, &text, reply_mid).await
                 } else {
-                    core.send_message(peer, &text).await
-                };
-                let _ = tx.send(r.err().map(|e| e.to_string())).await;
+                    core.send_reply(peer, &text, reply_mid).await
+                }
+                .map_err(|e| e.to_string());
+                let _ = tx.send(r).await;
             });
             let flash = flash.clone();
+            let state = Rc::clone(&state);
             glib::MainContext::default().spawn_local(async move {
-                if let Ok(Some(err)) = rx.recv().await {
-                    flash(&format!("Message didn't send — {err}"));
+                match rx.recv().await {
+                    Ok(Ok(mid)) => {
+                        let mut st = state.borrow_mut();
+                        if let Some(cached) = st.history_cache.get_mut(&peer) {
+                            cached.push(lantern_core::StoredMessage {
+                                mid,
+                                peer_id: peer,
+                                outgoing: true,
+                                ts: now,
+                                text: text_for_cache,
+                                state: 0,
+                                reply_to: reply_mid,
+                                sealed,
+                            });
+                        }
+                        let early = st.early_acks.remove(&mid);
+                        if let Some(tick) = tick_lbl {
+                            if let Some(ack) = early {
+                                tick.set_text(if ack >= 2 { "✓✓ opened" } else { "✓✓" });
+                                tick.set_tooltip_text(Some(if ack >= 2 {
+                                    "Opened"
+                                } else {
+                                    "Delivered"
+                                }));
+                            }
+                            st.msg_ticks.insert(mid, tick);
+                        }
+                    }
+                    Ok(Err(err)) => flash(&format!("Message didn't send — {err}")),
+                    Err(_) => {}
                 }
             });
         }
@@ -1418,9 +1820,14 @@ fn build_ui(
     {
         let send_path = send_path.clone();
         let backend = Rc::clone(&backend);
+        let set_reply = set_reply.clone();
         let key = gtk::EventControllerKey::new();
         key.set_propagation_phase(gtk::PropagationPhase::Capture);
         key.connect_key_pressed(move |_, keyval, _, modifier| {
+            if keyval == gdk::Key::Escape {
+                set_reply(None);
+                return glib::Propagation::Proceed;
+            }
             if keyval != gdk::Key::v || !modifier.contains(gdk::ModifierType::CONTROL_MASK) {
                 return glib::Propagation::Proceed;
             }
@@ -1537,6 +1944,7 @@ fn build_ui(
     {
         let backend = Rc::clone(&backend);
         let window_weak = window.downgrade();
+        let app_for_update = app.clone();
         update_btn.connect_clicked(move |btn| {
             let Some(window) = window_weak.upgrade() else {
                 return;
@@ -1608,6 +2016,7 @@ fn build_ui(
             let output = output.clone();
             let apply = apply.clone();
             let backend2 = Rc::clone(&backend);
+            let app_for_update = app_for_update.clone();
             glib::MainContext::default().spawn_local(async move {
                 let Ok(check) = rx.recv().await else { return };
                 spinner.stop();
@@ -1626,36 +2035,31 @@ fn build_ui(
                 let output2 = output.clone();
                 apply.connect_clicked(move |apply| {
                     apply.set_sensitive(false);
-                    // start() orphans the updater on purpose — it outlives
-                    // this process, because installing replaces this very
-                    // binary. So nothing is streamed back; progress is read
-                    // from the state file it writes.
-                    if let Err(e) = lantern_core::update::start(&backend2.data_dir) {
-                        status2.set_text("Could not start the update.");
-                        output2.set_text(&e);
-                        output2.set_visible(true);
-                        return;
-                    }
-                    status2.set_text("Updating…");
+                    status2.set_text("Starting updater…");
                     let data_dir = backend2.data_dir.clone();
+                    let (tx, rx) = async_channel::bounded::<Result<(), String>>(1);
+                    backend2.rt.spawn(async move {
+                        let _ = tx.send(lantern_core::update::start(&data_dir)).await;
+                    });
                     let status3 = status2.clone();
                     let output3 = output2.clone();
-                    glib::timeout_add_seconds_local(1, move || {
-                        let Some(st) = lantern_core::update::last_state(&data_dir) else {
-                            return glib::ControlFlow::Continue;
-                        };
-                        output3.set_text(&st.message);
-                        output3.set_visible(true);
-                        if st.is_running() {
-                            status3.set_text(&format!("Updating — {}…", st.step));
-                            return glib::ControlFlow::Continue;
+                    let apply_btn = apply.clone();
+                    let app_quit = app_for_update.clone();
+                    let data_dir = backend2.data_dir.clone();
+                    glib::MainContext::default().spawn_local(async move {
+                        let Ok(started) = rx.recv().await else { return };
+                        if let Err(e) = started {
+                            apply_btn.set_sensitive(true);
+                            status3.set_text("Could not start the update.");
+                            output3.set_text(&e);
+                            output3.set_visible(true);
+                            return;
                         }
-                        status3.set_text(if st.succeeded() {
-                            "Updated. Quit and reopen Lantern to run the new build."
-                        } else {
-                            "Update failed — see below."
-                        });
-                        glib::ControlFlow::Break
+                        status3.set_text("Updating… Closing Lantern to rebuild and reopen.");
+                        // Quit promptly so `packaging/update.sh --handoff` doesn't stall
+                        // waiting for this binary, then let it relaunch cleanly.
+                        glib::timeout_add_seconds_local_once(1, move || app_quit.quit());
+                        let _ = data_dir;
                     });
                 });
             });
@@ -1725,20 +2129,39 @@ fn build_ui(
                 .build();
 
             let backend = Rc::clone(&backend);
+            let state = Rc::clone(&state);
             let msg_box = msg_box.clone();
             let flash = flash.clone();
+            let set_reply = set_reply.clone();
             dialog.choose(Some(&window), None::<&gio::Cancellable>, move |answer| {
                 if answer != Ok(1) {
                     return;
                 }
-                let n = backend.core.clear_history(&peer);
+                set_reply(None);
+                {
+                    let mut st = state.borrow_mut();
+                    st.file_rows.clear();
+                    st.msg_ticks.clear();
+                    st.unread.remove(&peer);
+                    st.history_cache.insert(peer, Vec::new());
+                    st.last_sender = None;
+                }
                 while let Some(child) = msg_box.first_child() {
                     msg_box.remove(&child);
                 }
-                flash(&match n {
-                    0 => "Nothing to clear.".to_string(),
-                    1 => "Cleared 1 message from this machine.".to_string(),
-                    n => format!("Cleared {n} messages from this machine."),
+                let core = Arc::clone(&backend.core);
+                let (tx, rx) = async_channel::bounded::<usize>(1);
+                backend.rt.spawn(async move {
+                    let _ = tx.send(core.clear_history(&peer)).await;
+                });
+                let flash = flash.clone();
+                glib::MainContext::default().spawn_local(async move {
+                    let Ok(n) = rx.recv().await else { return };
+                    flash(&match n {
+                        0 => "Nothing to clear.".to_string(),
+                        1 => "Cleared 1 message from this machine.".to_string(),
+                        n => format!("Cleared {n} messages from this machine."),
+                    });
                 });
             });
         });
@@ -1845,10 +2268,51 @@ fn build_ui(
         let state = Rc::clone(&state);
         let backend = Rc::clone(&backend);
         let refresh_peers = refresh_peers.clone();
+        let search_gen = Rc::new(std::cell::Cell::new(0u64));
         search_entry.connect_search_changed(move |e| {
             let q = e.text().to_string();
-            state.borrow_mut().search_results = backend.core.search(&q, 50);
+            let trimmed = q.trim().to_string();
+            let gen = search_gen.get().wrapping_add(1);
+            search_gen.set(gen);
+            if trimmed.is_empty() {
+                let mut st = state.borrow_mut();
+                st.search_query.clear();
+                st.search_results.clear();
+                st.search_picks.clear();
+                st.last_roster_sig = None;
+                drop(st);
+                refresh_peers();
+                return;
+            }
+            {
+                let mut st = state.borrow_mut();
+                st.search_query = trimmed.clone();
+                st.last_roster_sig = None;
+            }
+            // Instant 0ms local contact match, then debounced FTS5 off main thread.
             refresh_peers();
+            let core = Arc::clone(&backend.core);
+            let rt = backend.rt.clone();
+            let search_gen = Rc::clone(&search_gen);
+            let state = Rc::clone(&state);
+            let refresh_peers = refresh_peers.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(140), move || {
+                if search_gen.get() != gen {
+                    return;
+                }
+                let (tx, rx) = async_channel::bounded(1);
+                rt.spawn(async move {
+                    let _ = tx.send(core.search(&trimmed, 50)).await;
+                });
+                glib::MainContext::default().spawn_local(async move {
+                    let Ok(hits) = rx.recv().await else { return };
+                    if search_gen.get() != gen {
+                        return;
+                    }
+                    state.borrow_mut().search_results = hits;
+                    refresh_peers();
+                });
+            });
         });
     }
 
@@ -1903,6 +2367,7 @@ fn build_ui(
         let state = Rc::clone(&state);
         let backend = Rc::clone(&backend);
         let refresh_peers = refresh_peers.clone();
+        let offline_note = offline_note.clone();
         glib::timeout_add_seconds_local(30, move || {
             let core = Arc::clone(&backend.core);
             let (tx, rx) = async_channel::bounded(1);
@@ -1911,16 +2376,34 @@ fn build_ui(
             });
             let state = Rc::clone(&state);
             let refresh_peers = refresh_peers.clone();
+            let offline_note = offline_note.clone();
             glib::MainContext::default().spawn_local(async move {
                 let Ok(live) = rx.recv().await else { return };
-                let mut st = state.borrow_mut();
-                for p in st.peers.iter_mut() {
-                    if let Some(v) = live.iter().find(|v| v.id == p.id) {
-                        p.online = v.online;
-                        p.state = v.state;
+                let selected_status = {
+                    let mut st = state.borrow_mut();
+                    for p in st.peers.iter_mut() {
+                        if let Some(v) = live.iter().find(|v| v.id == p.id) {
+                            p.online = v.online;
+                            p.state = v.state;
+                        }
+                    }
+                    st.selected.and_then(|sel| {
+                        st.peers
+                            .iter()
+                            .find(|p| p.id == sel)
+                            .map(|p| (p.online, p.name.clone()))
+                    })
+                };
+                if let Some((online, name)) = selected_status {
+                    if online {
+                        offline_note.set_visible(false);
+                    } else {
+                        offline_note.set_text(&format!(
+                            "{name} is offline — messages queue and deliver automatically when they reconnect."
+                        ));
+                        offline_note.set_visible(true);
                     }
                 }
-                drop(st);
                 refresh_peers();
             });
             glib::ControlFlow::Continue
@@ -1938,38 +2421,42 @@ fn build_ui(
         let set_file_state = set_file_state.clone();
         let set_file_progress = set_file_progress.clone();
         let show_link = show_link.clone();
+        let offline_note = offline_note.clone();
         let app = app.clone();
         let window = window.clone();
         glib::MainContext::default().spawn_local(async move {
             while let Ok(ev) = rx.recv().await {
                 match ev {
                     CoreEvent::PeerSeen { id, name, host, addr, state: pstate, group, .. } => {
-                        let mut st = state.borrow_mut();
-                        if let Some(p) = st.peers.iter_mut().find(|p| p.id == id) {
-                            p.name = name;
-                            p.host = host;
-                            p.addr = addr.to_string();
-                            p.state = pstate;
-                            p.online = true;
-                            p.group = group;
-                        } else {
-                            st.peers.push(PeerRow {
-                                id,
-                                name,
-                                host,
-                                addr: addr.to_string(),
-                                state: pstate,
-                                online: true,
-                                group,
+                        let is_selected = {
+                            let mut st = state.borrow_mut();
+                            if let Some(p) = st.peers.iter_mut().find(|p| p.id == id) {
+                                p.name = name;
+                                p.host = host;
+                                p.addr = addr.to_string();
+                                p.state = pstate;
+                                p.online = true;
+                                p.group = group;
+                            } else {
+                                st.peers.push(PeerRow {
+                                    id,
+                                    name,
+                                    host,
+                                    addr: addr.to_string(),
+                                    state: pstate,
+                                    online: true,
+                                    group,
+                                });
+                            }
+                            st.peers.sort_by(|a, b| {
+                                (a.group.is_empty(), &a.group, &a.name)
+                                    .cmp(&(b.group.is_empty(), &b.group, &b.name))
                             });
+                            st.selected == Some(id)
+                        };
+                        if is_selected {
+                            offline_note.set_visible(false);
                         }
-                        // Groups cluster together, like the roster they came
-                        // from; ungrouped peers sort after any group.
-                        st.peers.sort_by(|a, b| {
-                            (a.group.is_empty(), &a.group, &a.name)
-                                .cmp(&(b.group.is_empty(), &b.group, &b.name))
-                        });
-                        drop(st);
                         refresh_peers();
                     }
                     CoreEvent::FileOfferPending { peer_name, xid, name, size, .. } => {
@@ -2006,25 +2493,70 @@ fn build_ui(
                             },
                         );
                     }
-                    CoreEvent::MessageReceived { peer, peer_name, text, ts, mid, sealed, .. } => {
-                        let open = state.borrow().selected == Some(peer);
+                    CoreEvent::MessageReceived { peer, peer_name, text, ts, mid, reply_to, sealed } => {
+                        let (open, quote_owned, dnd) = {
+                            let mut st = state.borrow_mut();
+                            let open = st.selected == Some(peer);
+                            let q = if open {
+                                reply_to.and_then(|rid| {
+                                    st.history_cache.get(&peer).and_then(|msgs| {
+                                        msgs.iter().find(|m| m.mid == rid).map(|orig| {
+                                            let w = if orig.outgoing {
+                                                backend.my_name.clone()
+                                            } else {
+                                                peer_name.clone()
+                                            };
+                                            let b: String = if orig.sealed && !orig.outgoing {
+                                                "🔒 Sealed message".into()
+                                            } else {
+                                                orig.text.chars().take(90).collect()
+                                            };
+                                            (w, b)
+                                        })
+                                    })
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some(cached) = st.history_cache.get_mut(&peer) {
+                                cached.push(lantern_core::StoredMessage {
+                                    mid,
+                                    peer_id: peer,
+                                    outgoing: false,
+                                    ts,
+                                    text: text.clone(),
+                                    state: 1,
+                                    reply_to,
+                                    sealed,
+                                });
+                            }
+                            (open, q, st.dnd)
+                        };
                         if open {
-                            backend.core.mark_read(&peer);
+                            offline_note.set_visible(false);
+                            let core = Arc::clone(&backend.core);
+                            backend.rt.spawn(async move {
+                                core.mark_read(&peer);
+                            });
                             if sealed {
                                 append_sealed(&peer_name, &hex::encode(peer), ts, mid, peer);
                             } else {
-                                append_text(false, &peer_name, &hex::encode(peer), ts, None, &text, Some(mid));
+                                append_text(
+                                    false,
+                                    &peer_name,
+                                    &hex::encode(peer),
+                                    ts,
+                                    None,
+                                    &text,
+                                    Some(mid),
+                                    quote_owned.as_ref().map(|(w, b)| (w.as_str(), b.as_str())),
+                                );
                             }
                         } else {
                             *state.borrow_mut().unread.entry(peer).or_insert(0) += 1;
                             refresh_peers();
-                            // The macOS shell badges the dock; the desktop
-                            // equivalent is a notification, and only when the
-                            // window is not already in front of the user.
-                            if !window.is_active() {
+                            if !window.is_active() && !dnd {
                                 let n = gio::Notification::new(&peer_name);
-                                // A sealed message's whole point is that its
-                                // text is not lying on the lock screen.
                                 n.set_body(Some(if sealed {
                                     "sent a sealed message"
                                 } else {
@@ -2034,7 +2566,36 @@ fn build_ui(
                             }
                         }
                     }
-                    CoreEvent::MessageDelivered { .. } => {}
+                    CoreEvent::MessageDelivered { mid } => {
+                        let mut st = state.borrow_mut();
+                        if let Some(tick) = st.msg_ticks.get(&mid).cloned() {
+                            tick.set_text("✓✓");
+                            tick.set_tooltip_text(Some("Delivered"));
+                        } else {
+                            st.early_acks.entry(mid).or_insert(1);
+                        }
+                        for msgs in st.history_cache.values_mut() {
+                            if let Some(m) = msgs.iter_mut().find(|m| m.mid == mid) {
+                                m.state = m.state.max(1);
+                                break;
+                            }
+                        }
+                    }
+                    CoreEvent::MessageOpened { mid } => {
+                        let mut st = state.borrow_mut();
+                        if let Some(tick) = st.msg_ticks.get(&mid).cloned() {
+                            tick.set_text("✓✓ opened");
+                            tick.set_tooltip_text(Some("Opened"));
+                        } else {
+                            st.early_acks.insert(mid, 2);
+                        }
+                        for msgs in st.history_cache.values_mut() {
+                            if let Some(m) = msgs.iter_mut().find(|m| m.mid == mid) {
+                                m.state = m.state.max(2);
+                                break;
+                            }
+                        }
+                    }
                     CoreEvent::FileOffered { peer, peer_name, xid, name, size } => {
                         let open = state.borrow().selected == Some(peer);
                         if open {
@@ -2109,7 +2670,7 @@ fn build_ui(
                     CoreEvent::LinkChanged { status, detail } => show_link(status, detail),
                     CoreEvent::TrustWarning { detail, .. } => {
                         let now = glib::real_time() as u64 / 1000;
-                        append_text(false, "⚠ Trust warning", "warn", now, None, &detail, None);
+                        append_text(false, "⚠ Trust warning", "warn", now, None, &detail, None, None);
                     }
                     _ => {}
                 }
@@ -2137,10 +2698,4 @@ fn build_ui(
         window.present();
     }
     window
-}
-
-/// The core's identity fingerprint (helper — core exposes id bytes).
-fn lantern_crypto_fingerprint(core: &Core) -> [u8; 32] {
-    // words_for hashes internally; reuse the identity bytes directly.
-    core.identity_id()
 }
