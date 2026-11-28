@@ -2694,7 +2694,10 @@ fn build_ui(
 
     // Started by the autostart entry at login: stay in the background until
     // a message or a launcher click warrants a window.
-    if std::env::var_os("LANTERN_START_HIDDEN").is_none() {
+    let start_hidden = std::env::var("LANTERN_START_HIDDEN")
+        .map(|v| matches!(v.trim(), "1" | "true"))
+        .unwrap_or(false);
+    if !start_hidden {
         window.present();
     }
     window

@@ -56,6 +56,7 @@ if [ "$(uname)" = "Linux" ]; then
 fi
 
 # 2. Rust ---------------------------------------------------------------------
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$PATH"
 if [ -f "$HOME/.cargo/env" ]; then . "$HOME/.cargo/env"; fi
 if ! command -v cargo >/dev/null 2>&1; then
     bold "Step 2: installing Rust (rustup, official installer)…"

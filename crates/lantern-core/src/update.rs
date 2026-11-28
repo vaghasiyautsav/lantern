@@ -312,8 +312,11 @@ pub fn start(data_dir: &Path) -> Result<(), String> {
     }
 
     // `sh -c` exits at once, leaving the script parented to init and immune
-    // to this process going away moments later.
+    // to this process going away moments later. Clear `LANTERN_START_HIDDEN`
+    // (inherited from a login-autostarted Linux instance) so an explicitly
+    // requested update reopens with a visible window.
     let status = Command::new("sh")
+        .env_remove("LANTERN_START_HIDDEN")
         .arg("-c")
         .arg(r#"nohup bash "$1" --handoff "$2" "$3" >> "$4" 2>&1 & exit 0"#)
         .arg("sh")

@@ -924,3 +924,24 @@ committing, plus `swiftc` on macOS):
     reply quotes (`msg.reply` + Esc strip), DND header toggle, and offline notice bar.
 - **Windows CI package note (resolved):** `.github/workflows/ci.yml` already
   runs `bash packaging/make-windows.sh` and uploads `dist/lantern-windows-x64.zip`.
+- **Update relaunch & macOS sheet quit fixes:**
+  - **Linux (`update.rs`, `packaging/update.sh`, `linux-native`):** autostarted
+    `lantern-gtk` carries `LANTERN_START_HIDDEN=1`, which was inherited across
+    `update::start` → `update.sh --handoff` → `relaunch()`, causing the newly
+    updated app to start silently without presenting its window. Removed
+    `LANTERN_START_HIDDEN` in both `update::start` (`.env_remove`) and
+    `relaunch()` (`unset`), redirected `relaunch` stdio (`</dev/null`), and
+    tightened `linux-native` to hide only when `LANTERN_START_HIDDEN` is `"1"`
+    or `"true"`.
+  - **macOS (`Lantern.swift`, `packaging/update.sh`, `install.sh`):**
+    `applyUpdate()` disabled `Close` and called `NSApp.terminate(nil)` while the
+    SwiftUI `.sheet` was still presented (AppKit can refuse termination on an
+    attached modal sheet), and `update.sh --handoff` only killed `lantern-gui`,
+    leaving `Lantern.app` stuck open on the popup. Now `quitForUpdater()`
+    dismisses `showUpdates`, calls `window.endSheet`, terminates child `engine`,
+    calls `NSApp.terminate(nil)` with a `0.8s` `exit(0)` fallback; `UpdateSheet`
+    shows `"Starting updater…"` and inline errors (`updateError`) and never
+    disables `"Close"`; `update.sh` waits for / terminates
+    `Lantern.app/Contents/MacOS/Lantern`, includes `/opt/homebrew/bin` +
+    `~/.cargo/bin` in `PATH` for GUI-launched builds, and records `say ok done`
+    before `relaunch` so the restarted app sees `"ok"`.

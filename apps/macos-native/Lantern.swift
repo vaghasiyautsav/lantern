@@ -364,10 +364,12 @@ final class Model: ObservableObject {
     @Published var showUpdates = false
     /// nil while a check is in flight.
     @Published var updateInfo: UpdateInfo?
+    @Published var updateError: String?
     @Published var updateStarting = false
     /// Set once the updater is away: the app is about to quit itself, and the
     /// sheet says so rather than looking frozen.
     @Published var updateHandedOff = false
+    private var updateCheckGen = 0
 
     /// Whether discovery can reach the network at all. Drives the one banner
     /// that explains an empty sidebar in terms someone can act on.
@@ -479,10 +481,15 @@ final class Model: ObservableObject {
         }
     }
 
-    func postJSON(_ path: String, _ body: [String: Any]) async -> [String: Any]? {
+    func postJSON(
+        _ path: String,
+        _ body: [String: Any],
+        timeout: TimeInterval? = nil
+    ) async -> [String: Any]? {
         guard let url = URL(string: BASE + path) else { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        if let timeout { req.timeoutInterval = timeout }
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         do {
@@ -495,10 +502,15 @@ final class Model: ObservableObject {
 
     /// POST that decodes a typed answer, for endpoints whose reply is a
     /// structure rather than an acknowledgement.
-    func postDecoding<T: Decodable>(_ path: String, _ body: [String: Any]) async -> T? {
+    func postDecoding<T: Decodable>(
+        _ path: String,
+        _ body: [String: Any],
+        timeout: TimeInterval? = nil
+    ) async -> T? {
         guard let url = URL(string: BASE + path) else { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        if let timeout { req.timeoutInterval = timeout }
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         do {
@@ -854,39 +866,76 @@ final class Model: ObservableObject {
 
     func checkForUpdates() {
         updateInfo = nil
+        updateError = nil
+        updateStarting = false
+        updateHandedOff = false
+        updateCheckGen &+= 1
+        let gen = updateCheckGen
         Task {
+            guard engineUp else {
+                if gen == updateCheckGen {
+                    updateError = "Still connecting to the Lantern engine — wait a moment and try again."
+                }
+                return
+            }
             // Deliberately not cached: "up to date" is only worth saying if
             // it was just checked.
             guard let info: UpdateInfo = await postDecoding(
-                "/api/update/check", [:])
+                "/api/update/check", [:], timeout: 30)
             else {
-                flash("Couldn't check for updates — the engine didn't answer.")
-                showUpdates = false
+                if gen == updateCheckGen {
+                    updateError = "Couldn't check for updates — the engine didn't answer in time."
+                }
                 return
             }
-            updateInfo = info
+            if gen == updateCheckGen {
+                updateInfo = info
+            }
         }
     }
 
     /// Hand off to the detached updater, then get out of its way: it can't
     /// replace the binaries this app is running from while it's running.
     func applyUpdate() {
+        guard !updateStarting && !updateHandedOff else { return }
+        updateError = nil
         updateStarting = true
         Task {
-            let r = await postJSON("/api/update/apply", [:])
+            let r = await postJSON("/api/update/apply", [:], timeout: 15)
             updateStarting = false
             if let error = r?["error"] as? String {
-                flash("Can't update: \(error)")
+                updateError = "Can't update: \(error)"
                 return
             }
             guard r?["started"] as? Bool == true else {
-                flash("Couldn't start the update — the engine didn't answer.")
+                updateError = "Couldn't start the update — the engine didn't answer."
                 return
             }
             updateHandedOff = true
-            // Long enough to read the sheet, short enough not to stall handoff.
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            // Long enough to read the sheet, then dismiss the sheet and exit
+            // cleanly: AppKit can refuse NSApp.terminate while a modal sheet
+            // is still attached.
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            quitForUpdater()
+        }
+    }
+
+    private func quitForUpdater() {
+        showUpdates = false
+        for window in NSApp.windows {
+            for sheet in window.sheets {
+                window.endSheet(sheet)
+            }
+        }
+        if let delegate = NSApp.delegate as? EngineDelegate {
+            delegate.engine?.terminate()
+            delegate.engine = nil
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
             NSApp.terminate(nil)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+            exit(0)
         }
     }
 
@@ -2025,6 +2074,11 @@ struct UpdateSheet: View {
                       systemImage: "arrow.triangle.2.circlepath")
                     .font(.system(size: 12.5))
                     .frame(maxWidth: .infinity, alignment: .leading)
+            } else if let err = model.updateError {
+                Label(err, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12.5))
+                    .foregroundColor(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             } else if let info = model.updateInfo {
                 if let blocked = info.blocked {
                     Label(blocked, systemImage: "exclamationmark.triangle.fill")
@@ -2069,6 +2123,13 @@ struct UpdateSheet: View {
                 }
             }
 
+            if model.updateStarting {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Starting updater…").font(.system(size: 12.5))
+                }
+            }
+
             HStack {
                 if let repo = model.build?.repo {
                     Text(repo)
@@ -2080,8 +2141,11 @@ struct UpdateSheet: View {
                 }
                 Spacer()
                 Button("Close") { model.showUpdates = false }
-                    .disabled(model.updateHandedOff)
-                if model.updateInfo?.can_update == true && !model.updateHandedOff {
+                    .keyboardShortcut(.cancelAction)
+                if model.updateError != nil && model.updateInfo == nil {
+                    Button("Try Again") { model.checkForUpdates() }
+                        .keyboardShortcut(.defaultAction)
+                } else if model.updateInfo?.can_update == true && !model.updateHandedOff {
                     Button("Update and Reopen") { model.applyUpdate() }
                         .keyboardShortcut(.defaultAction)
                         .disabled(model.updateStarting)
