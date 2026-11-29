@@ -12,6 +12,7 @@ import SwiftUI
 import AppKit
 import ImageIO
 import Network
+import QuartzCore
 import UniformTypeIdentifiers
 import UserNotifications
 
@@ -284,6 +285,9 @@ enum ChatKind: Equatable {
 
 struct ChatItem: Identifiable, Equatable {
     var id: String // mid or xid
+    /// Keeps SwiftUI row identity steady while an optimistic local send
+    /// swaps `"local-..."` for the engine's UUID during entrance animation.
+    var stableId: String? = nil
     var outgoing: Bool
     var ts: UInt64
     var kind: ChatKind
@@ -291,6 +295,20 @@ struct ChatItem: Identifiable, Equatable {
     /// mid of the message this one answers.
     var replyTo: String?
     var opened: Bool = false
+    /// Only newly sent or received rows animate in; chat switches stay 0ms.
+    var animateIn: Bool = false
+
+    var viewID: String { stableId ?? id }
+
+    static func == (lhs: ChatItem, rhs: ChatItem) -> Bool {
+        lhs.id == rhs.id
+            && lhs.outgoing == rhs.outgoing
+            && lhs.ts == rhs.ts
+            && lhs.kind == rhs.kind
+            && lhs.delivered == rhs.delivered
+            && lhs.replyTo == rhs.replyTo
+            && lhs.opened == rhs.opened
+    }
 }
 
 /// What a reply quotes: resolved at render time from the timeline, so a
@@ -601,14 +619,19 @@ final class Model: ObservableObject {
 
     func loadHistory(_ peerID: String) async {
         guard let hist: [HistoryMessage] = await getJSON("/api/history/\(peerID)") else { return }
+        let existingById = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
         let mapped = hist.map {
-            ChatItem(
-                id: $0.mid, outgoing: $0.outgoing, ts: $0.ts,
+            let prev = existingById[$0.mid]
+            return ChatItem(
+                id: $0.mid,
+                stableId: prev?.stableId,
+                outgoing: $0.outgoing, ts: $0.ts,
                 kind: ($0.sealed ?? false) && !$0.outgoing
                     ? .sealed : .text($0.text),
                 delivered: $0.state >= 1,
                 replyTo: $0.reply_to,
-                opened: $0.state >= 2)
+                opened: $0.state >= 2,
+                animateIn: prev?.animateIn ?? false)
         }
         historyCache[peerID] = mapped
         if let last = mapped.last {
@@ -669,15 +692,17 @@ final class Model: ObservableObject {
         seal = false
         draft = ""
         replyingTo = nil
-        // Append optimistically at 0ms for WhatsApp-like responsiveness, then
-        // reconcile the real message id as soon as the local engine responds.
+        // Append optimistically at 0ms, then reconcile the engine UUID without
+        // resetting view identity so the iMessage entrance glide never restarts.
         let optimistic = ChatItem(
-            id: tempID, outgoing: true, ts: now,
+            id: tempID, stableId: tempID, outgoing: true, ts: now,
             kind: .text(text), delivered: false,
-            replyTo: answering)
+            replyTo: answering, animateIn: true)
         items.append(optimistic)
         lastPreviews[peer] = ChatPreview(text: sealNow ? "🔒 \(text)" : text, ts: now, outgoing: true)
-        historyCache[peer, default: []].append(optimistic)
+        var cachedCopy = optimistic
+        cachedCopy.animateIn = false
+        historyCache[peer, default: []].append(cachedCopy)
         Task {
             var body: [String: Any] = ["peer": peer, "text": text]
             if let answering { body["reply_to"] = answering }
@@ -999,7 +1024,7 @@ final class Model: ObservableObject {
         } else {
             items.append(ChatItem(
                 id: xid, outgoing: outgoing, ts: nowMS(),
-                kind: kind, delivered: done))
+                kind: kind, delivered: done, animateIn: true))
         }
     }
 
@@ -1068,13 +1093,16 @@ final class Model: ObservableObject {
             let incoming = ChatItem(
                 id: mid, outgoing: false, ts: ts,
                 kind: sealed ? .sealed : .text(text), delivered: true,
-                replyTo: ev["reply_to"] as? String)
+                replyTo: ev["reply_to"] as? String,
+                animateIn: peer == selected)
             lastPreviews[peer] = ChatPreview(
                 text: sealed ? "🔒 Sealed message" : text,
                 ts: ts,
                 outgoing: false)
             if historyCache[peer] != nil {
-                historyCache[peer]?.append(incoming)
+                var cachedCopy = incoming
+                cachedCopy.animateIn = false
+                historyCache[peer]?.append(cachedCopy)
             }
             if peer == selected {
                 items.append(incoming)
@@ -1652,6 +1680,11 @@ struct MessageRow: View {
     /// the same reason — a delete you can only reach by right-click on a
     /// bubble that swallows right-clicks is a delete nobody can find.
     @State private var hovering = false
+    /// Drives the calm iMessage-like slide + fade for live arrivals; stayed
+    /// unused (`!item.animateIn`) when history loads so switching stays 0ms.
+    @State private var appeared = false
+
+    private var visibleInPlace: Bool { !item.animateIn || appeared }
 
     /// iMessage's proportions: a bubble never runs the full width, so the
     /// eye always has the ragged edge to track who is speaking.
@@ -1811,6 +1844,19 @@ struct MessageRow: View {
             }
         }
         .padding(.top, showsHeader ? 8 : 2)
+        .opacity(visibleInPlace ? 1 : 0)
+        .scaleEffect(visibleInPlace ? 1 : 0.92,
+                     anchor: item.outgoing ? .bottomTrailing : .bottomLeading)
+        .offset(y: visibleInPlace ? 0 : 28)
+        .onAppear {
+            if item.animateIn && !appeared {
+                DispatchQueue.main.async {
+                    withAnimation(.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.56)) {
+                        appeared = true
+                    }
+                }
+            }
+        }
         .onHover { hovering = $0 }
     }
 }
@@ -2455,12 +2501,15 @@ struct ScrollWatcher: NSViewRepresentable {
     final class WatcherView: NSView {
         var onChange: ((Bool) -> Void)?
         /// Scrolled to the end — by the person or by us — and not scrolled
-        /// away since. While this holds, anything that changes size (a
-        /// message arriving, the composer growing, a preview loading) is
-        /// followed down to the new end at once.
+        /// away since.
         private(set) var following = true
         private weak var watched: NSScrollView?
-        private var last: (offset: CGFloat, visible: CGFloat, content: CGFloat)?
+        private var last: (offset: CGFloat, visible: CGFloat, content: CGFloat,
+                           markerMax: CGFloat, distance: CGFloat)?
+        private var liveScrolling = false
+        private var smoothFollowUntil: TimeInterval = 0
+        private var animatingScrollUntil: TimeInterval = 0
+        private var animatedGoalMaxY: CGFloat = 0
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -2475,6 +2524,7 @@ struct ScrollWatcher: NSViewRepresentable {
             center.removeObserver(self)
             watched = sv
             last = nil
+            liveScrolling = false
             let clip = sv.contentView
             clip.postsBoundsChangedNotifications = true
             clip.postsFrameChangedNotifications = true
@@ -2482,6 +2532,10 @@ struct ScrollWatcher: NSViewRepresentable {
                                name: NSView.boundsDidChangeNotification, object: clip)
             center.addObserver(self, selector: #selector(changed),
                                name: NSView.frameDidChangeNotification, object: clip)
+            center.addObserver(self, selector: #selector(liveScrollStarted),
+                               name: NSScrollView.willStartLiveScrollNotification, object: sv)
+            center.addObserver(self, selector: #selector(liveScrollEnded),
+                               name: NSScrollView.didEndLiveScrollNotification, object: sv)
             if let doc = sv.documentView {
                 doc.postsFrameChangedNotifications = true
                 center.addObserver(self, selector: #selector(changed),
@@ -2494,17 +2548,59 @@ struct ScrollWatcher: NSViewRepresentable {
             changed()
         }
 
+        func prepareInstantLoad() {
+            following = true
+            smoothFollowUntil = 0
+            animatingScrollUntil = 0
+            last = nil
+        }
+
+        func beginSmoothFollow(duration: TimeInterval = 0.68) {
+            following = true
+            smoothFollowUntil = Date().timeIntervalSinceReferenceDate + duration
+        }
+
+        @objc private func liveScrollStarted() {
+            liveScrolling = true
+            animatingScrollUntil = 0
+            smoothFollowUntil = 0
+        }
+
+        @objc private func liveScrollEnded() {
+            liveScrolling = false
+            changed()
+        }
+
         /// Puts the end marker at the bottom edge of the visible area.
-        func scrollToEnd() {
+        func scrollToEnd(animated: Bool = false) {
             following = true
             guard let sv = watched, let doc = sv.documentView else { return }
             let clip = sv.contentView
             let visible = clip.documentVisibleRect
             let marker = convert(bounds, to: doc)
+            let content = doc.frame.height
+            let markerMax = doc.isFlipped ? marker.maxY : (content - marker.minY)
             let y = doc.isFlipped ? marker.maxY - visible.height : marker.minY
-            let top = max(0, doc.frame.height - visible.height)
+            let top = max(0, content - visible.height)
             let target = NSPoint(x: visible.minX, y: min(max(0, y), top))
-            if abs(target.y - visible.minY) > 0.5 {
+            guard abs(target.y - visible.minY) > 0.5 else {
+                onChange?(following)
+                return
+            }
+            if animated {
+                animatingScrollUntil = Date().timeIntervalSinceReferenceDate + 0.52
+                animatedGoalMaxY = markerMax
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.48
+                    ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
+                    ctx.allowsImplicitAnimation = true
+                    clip.animator().setBoundsOrigin(target)
+                } completionHandler: { [weak sv, weak clip] in
+                    guard let sv, let clip else { return }
+                    sv.reflectScrolledClipView(clip)
+                }
+            } else {
+                animatingScrollUntil = 0
                 clip.scroll(to: target)
                 sv.reflectScrolledClipView(clip)
             }
@@ -2517,27 +2613,54 @@ struct ScrollWatcher: NSViewRepresentable {
             let marker = convert(bounds, to: doc)
             let content = doc.frame.height
             let offset = doc.isFlipped ? visible.minY : content - visible.maxY
+            let markerMax = doc.isFlipped ? marker.maxY : (content - marker.minY)
             // Points of content below the visible area.
             let distance = doc.isFlipped
                 ? marker.maxY - visible.maxY
                 : visible.minY - marker.minY
-            // A scroll is the position moving while the visible area and the
-            // content both keep their size. When the composer grows or
-            // shrinks AppKit nudges the position to fit; that isn't the
-            // person scrolling away, and mustn't stop the following.
-            var scrolled = true
-            if let last {
-                scrolled = abs(last.offset - offset) > 0.5
-                    && abs(last.visible - visible.height) < 0.5
-                    && abs(last.content - content) < 0.5
-            }
-            last = (offset, visible.height, content)
-            if scrolled {
-                following = distance <= 60
-            } else if following && distance > 0.5 {
-                scrollToEnd()
+
+            let now = Date().timeIntervalSinceReferenceDate
+            if liveScrolling {
+                // Never snap back while the user's fingers/wheel are actively
+                // scrolling — even if LazyVStack re-estimates row heights mid-scroll.
+                let movedUp = last.map { offset < $0.offset - 0.5 && distance > 4 } ?? false
+                following = movedUp ? false : (distance <= 16)
+                last = (offset, visible.height, content, markerMax, distance)
+                onChange?(following)
                 return
             }
+
+            if now < animatingScrollUntil {
+                if markerMax > animatedGoalMaxY + 2.0 && following {
+                    scrollToEnd(animated: true)
+                    return
+                }
+                last = (offset, visible.height, content, markerMax, distance)
+                return
+            }
+
+            if let last {
+                let movedOffset = abs(last.offset - offset) > 0.5
+                let sameVisible = abs(last.visible - visible.height) < 0.5
+                let markerGrew = markerMax > last.markerMax + 0.5
+                let scrolledUp = distance > last.distance + 0.5 && offset < last.offset - 0.5
+
+                if scrolledUp {
+                    following = distance <= 4
+                } else if movedOffset && sameVisible && !markerGrew {
+                    following = distance <= 16
+                } else if following && distance > 0.5 {
+                    let useAnim = now < smoothFollowUntil
+                    self.last = (offset, visible.height, content, markerMax, distance)
+                    scrollToEnd(animated: useAnim)
+                    return
+                }
+            } else if following && distance > 0.5 {
+                last = (offset, visible.height, content, markerMax, distance)
+                scrollToEnd(animated: false)
+                return
+            }
+            last = (offset, visible.height, content, markerMax, distance)
             onChange?(following)
         }
 
@@ -2548,7 +2671,11 @@ struct ScrollWatcher: NSViewRepresentable {
 /// Lets SwiftUI ask the ScrollWatcher for an exact scroll to the end.
 final class ScrollEndHandle {
     weak var view: ScrollWatcher.WatcherView?
-    func scrollToEnd() { view?.scrollToEnd() }
+    func prepareInstantLoad() { view?.prepareInstantLoad() }
+    func beginSmoothFollow(duration: TimeInterval = 0.68) {
+        view?.beginSmoothFollow(duration: duration)
+    }
+    func scrollToEnd(animated: Bool = false) { view?.scrollToEnd(animated: animated) }
 }
 
 struct ConversationView: View {
@@ -2623,18 +2750,25 @@ struct ConversationView: View {
     /// by itself.
     private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool) {
         unseenBelow = 0
+        if animated {
+            scroller.beginSmoothFollow(duration: 0.68)
+        } else {
+            scroller.prepareInstantLoad()
+        }
         DispatchQueue.main.async {
             if animated {
-                withAnimation(.easeOut(duration: 0.16)) {
+                withAnimation(.timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.52)) {
                     proxy.scrollTo(Self.bottomID, anchor: .bottom)
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                    scroller.scrollToEnd()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                    if scroller.view?.following ?? true {
+                        scroller.scrollToEnd(animated: true)
+                    }
                 }
             } else {
                 proxy.scrollTo(Self.bottomID, anchor: .bottom)
-                scroller.scrollToEnd()
-                DispatchQueue.main.async { scroller.scrollToEnd() }
+                scroller.scrollToEnd(animated: false)
+                DispatchQueue.main.async { scroller.scrollToEnd(animated: false) }
             }
         }
     }
@@ -2738,11 +2872,13 @@ struct ConversationView: View {
             },
             onDelete: { model.deleteMessage(item) },
             filePath: model.filePaths[item.id])
-            .id(item.id)
             .background(
                 RoundedRectangle(cornerRadius: 10)
                     .fill(Color.accentColor.opacity(
-                        highlighted == item.id ? 0.13 : 0)))
+                        highlighted == item.id ? 0.13 : 0))
+                    // Scroll anchor lives on the background so swapping
+                    // "local-..." -> UUID never resets MessageRow's entrance state.
+                    .id(item.id))
     }
 
     var body: some View {
@@ -2825,7 +2961,7 @@ struct ConversationView: View {
                             }
                             // Older history, built as it scrolls into view.
                             LazyVStack(alignment: .leading, spacing: 0) {
-                                ForEach(indexed[..<split], id: \.element.id) { idx, item in
+                                ForEach(indexed[..<split], id: \.element.viewID) { idx, item in
                                     messageRow(idx, item, peer: peer, proxy: proxy)
                                 }
                             }
@@ -2840,7 +2976,7 @@ struct ConversationView: View {
                             // Not everything: 500 messages built eagerly
                             // took 1.5s to open and 0.3s per message sent.
                             VStack(alignment: .leading, spacing: 0) {
-                                ForEach(indexed[split...], id: \.element.id) { idx, item in
+                                ForEach(indexed[split...], id: \.element.viewID) { idx, item in
                                     messageRow(idx, item, peer: peer, proxy: proxy)
                                 }
                             }

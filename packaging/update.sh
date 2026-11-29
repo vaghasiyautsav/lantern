@@ -24,6 +24,10 @@
 #     divergence resolved by a script, is not this tool's decision to make.
 set -u
 
+# GUI-launched updaters (Finder on macOS, desktop autostart on Linux) inherit
+# a stripped PATH; include standard toolchain locations before checking tools.
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$PATH"
+
 MODE=install
 case "${1:-}" in
     --check)   MODE=check;   shift ;;
@@ -63,13 +67,20 @@ say() { # state step message [commit]
 # but couldn't reopen the window is still a successful update, and a failed one
 # must still put back the Lantern it closed.
 relaunch() {
+    # Clear autostart's hidden flag so reopening after an update presents the window.
+    unset LANTERN_START_HIDDEN
     if [ "$(uname)" = "Darwin" ]; then
-        open -a /Applications/Lantern.app 2>/dev/null \
-            || open -a "$HOME/Applications/Lantern.app" 2>/dev/null || true
+        if [ -w "/Applications" ] && [ -d "/Applications/Lantern.app" ]; then
+            open /Applications/Lantern.app >/dev/null 2>&1 || true
+        elif [ -d "$HOME/Applications/Lantern.app" ]; then
+            open "$HOME/Applications/Lantern.app" >/dev/null 2>&1 || true
+        elif [ -d "/Applications/Lantern.app" ]; then
+            open /Applications/Lantern.app >/dev/null 2>&1 || true
+        fi
     elif [ -x "$HOME/.lantern/bin/lantern-gtk" ]; then
-        nohup "$HOME/.lantern/bin/lantern-gtk" >/dev/null 2>&1 &
+        nohup "$HOME/.lantern/bin/lantern-gtk" </dev/null >/dev/null 2>&1 &
     elif [ -x "$HOME/.lantern/bin/lantern-gui" ]; then
-        nohup "$HOME/.lantern/bin/lantern-gui" >/dev/null 2>&1 &
+        nohup "$HOME/.lantern/bin/lantern-gui" </dev/null >/dev/null 2>&1 &
     fi
 }
 
@@ -174,14 +185,23 @@ fi
 # running Lantern keeps working on its old inode until someone restarts it.
 if [ "$MODE" = "handoff" ]; then
     say running wait "Waiting for Lantern to quit"
+    lantern_running() {
+        pgrep -f 'lantern-gui' >/dev/null 2>&1 \
+            || pgrep -f 'lantern-gtk' >/dev/null 2>&1 \
+            || pgrep -f 'Lantern\.app/Contents/MacOS/Lantern' >/dev/null 2>&1
+    }
     for _ in 1 2 3 4 5; do
-        pgrep -f 'lantern-gui' >/dev/null 2>&1 || pgrep -f 'lantern-gtk' >/dev/null 2>&1 || break
+        lantern_running || break
         sleep 1
     done
     pkill -f 'lantern-gui' >/dev/null 2>&1 || true
     pkill -f 'lantern-gtk' >/dev/null 2>&1 || true
+    pkill -f 'Lantern\.app/Contents/MacOS/Lantern' >/dev/null 2>&1 || true
     CLOSED=1
-    sleep 0.5
+    for _ in 1 2 3 4; do
+        lantern_running || break
+        sleep 0.5
+    done
 fi
 
 # 4. Fast-forward and build -------------------------------------------------
@@ -206,12 +226,14 @@ elif [ "$RC" != "0" ]; then
 fi
 
 # 5. Finish -----------------------------------------------------------------
+# Record success before relaunching so the reopened app never races ahead of
+# update.state and misses the completion notice (reopening itself is best-effort).
+say ok done "Updated to $AFTER" "$AFTER"
 if [ "$MODE" = "handoff" ]; then
-    say running relaunch "Reopening Lantern" "$AFTER"
+    printf '\n=== [%s] relaunch: Reopening Lantern (%s)\n' "$(date '+%H:%M:%S')" "$AFTER"
     relaunch
 elif pgrep -f 'lantern-gtk' >/dev/null 2>&1 || pgrep -f 'lantern-gui' >/dev/null 2>&1; then
     bold "Lantern is running — quit and reopen it to use the new build."
 fi
 
-say ok done "Updated to $AFTER" "$AFTER"
 echo "Now at $AFTER."

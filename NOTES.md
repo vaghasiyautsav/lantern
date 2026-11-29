@@ -945,3 +945,20 @@ committing, plus `swiftc` on macOS):
     `Lantern.app/Contents/MacOS/Lantern`, includes `/opt/homebrew/bin` +
     `~/.cargo/bin` in `PATH` for GUI-launched builds, and records `say ok done`
     before `relaunch` so the restarted app sees `"ok"`.
+- **iMessage-like animations, macOS scroll fix, and Linux bubble clarity:**
+  - **macOS (`Lantern.swift`):** fixed `ScrollWatcher` snapping the viewport
+    back to the bottom whenever `LazyVStack` adjusted estimated content height
+    within 60pt (`liveScrolling` tracking via `willStartLiveScrollNotification` /
+    `didEndLiveScrollNotification`, 16pt/4pt thresholds, never fighting user
+    scroll). Added calm iMessage-like entrance glide (`0.56s` cubic-bezier
+    fade + scale + slide-up via `animateIn`, preserved across `local-` → UUID
+    reconciliation with `ChatItem.viewID`) synced with smooth `NSAnimationContext`
+    scrolling (`scrollToEnd(animated:)`), leaving history opens at 0ms.
+  - **Linux (`apps/linux-native/src/main.rs`):** separated sender vs receiver
+    visually with `@theme_selected_bg_color` / `@theme_selected_fg_color`
+    right-aligned accent bubbles (`16px 16px 4px 16px`, contrasted selection) vs
+    elevated card incoming bubbles (`16px 16px 16px 4px` with peer avatar +
+    turn caption), 72px opposite-side gutters so long messages never span across
+    the pane, timestamps/ticks tucked below bubbles, direct row weak-ref deletion,
+    and 500ms `gtk::Revealer` (`SlideUp`) + CSS fade entrance animations for
+    live sends/receives while history switches stay 0ms.

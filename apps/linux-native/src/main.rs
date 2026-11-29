@@ -367,16 +367,46 @@ const STYLE: &str = "
 .lantern-av-3 { background-color: #7d3bed; }
 .lantern-av-4 { background-color: #0369a1; }
 .lantern-av-5 { background-color: #bf175c; }
-/* Both bubble tints derive from the theme's own foreground, so they track
-   light and dark without hardcoding a palette. Outgoing is the stronger of
-   the two; alignment already carries most of the distinction. Laltain green
-   stays reserved for the mark (brand guide §04). */
+/* Outgoing bubbles use the platform accent fill with high-contrast foreground
+   text; incoming bubbles use a distinct elevated card fill + asymmetrical corner
+   tails so sender vs receiver stays unmistakable even on long messages.
+   Laltain green stays reserved for the mark (brand guide §04). */
 .lantern-bubble {
-    border-radius: 14px;
-    padding: 6px 11px;
+    border-radius: 16px;
+    padding: 8px 13px;
 }
-.lantern-bubble-in  { background-color: alpha(currentColor, 0.08); }
-.lantern-bubble-out { background-color: alpha(currentColor, 0.18); }
+.lantern-bubble-in {
+    background-color: alpha(currentColor, 0.09);
+    border: 1px solid alpha(currentColor, 0.11);
+    border-radius: 16px 16px 16px 4px;
+}
+.lantern-bubble-out {
+    background-color: @theme_selected_bg_color;
+    color: @theme_selected_fg_color;
+    border-radius: 16px 16px 4px 16px;
+}
+.lantern-bubble-out label,
+.lantern-bubble-out image {
+    color: @theme_selected_fg_color;
+}
+.lantern-bubble-out .dim-label {
+    color: alpha(@theme_selected_fg_color, 0.80);
+}
+.lantern-bubble-out selection {
+    background-color: alpha(@theme_selected_fg_color, 0.28);
+    color: @theme_selected_fg_color;
+}
+.lantern-bubble-out.lantern-filecard {
+    border: 1px solid alpha(@theme_selected_fg_color, 0.26);
+}
+.lantern-row {
+    transition: opacity 460ms cubic-bezier(0.22, 1, 0.36, 1),
+                transform 500ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.lantern-row-enter {
+    opacity: 0;
+    transform: translateY(14px);
+}
 .lantern-quote {
     border-left: 3px solid @theme_selected_bg_color;
     padding: 3px 8px;
@@ -851,11 +881,14 @@ fn build_ui(
         reply_cancel.connect_clicked(move |_| set_reply(None));
     }
 
-    // One chat row: avatar and bubble, mirrored for our own messages, with
-    // WhatsApp-style grouping for consecutive messages within 5 minutes.
+    // One chat row: unmistakable right-aligned accent outgoing bubbles vs
+    // left-aligned peer-avatar card incoming bubbles, with opposite-side gutters
+    // so even long messages never span full width, and optional smooth
+    // iMessage-like reveal animation for live arrivals.
     let append_row = {
         let msg_box = msg_box.clone();
         let pin_to_bottom = pin_to_bottom.clone();
+        let stick = Rc::clone(&stick);
         let state = Rc::clone(&state);
         move |outgoing: bool,
               sender: &str,
@@ -863,8 +896,9 @@ fn build_ui(
               ts: u64,
               delivery: Option<u8>,
               quote: Option<(&str, &str)>,
-              body: &gtk::Widget|
-              -> Option<gtk::Label> {
+              body: &gtk::Widget,
+              animate: bool|
+              -> (Option<gtk::Label>, glib::WeakRef<gtk::Widget>) {
             let same_run = {
                 let mut st = state.borrow_mut();
                 let same = st.last_sender.is_some_and(|(was_out, prev_ts)| {
@@ -875,38 +909,33 @@ fn build_ui(
             };
 
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            row.set_margin_top(if same_run { 1 } else { 6 });
+            row.add_css_class("lantern-row");
+            row.set_halign(gtk::Align::Fill);
+            row.set_margin_top(if same_run { 2 } else { 10 });
             row.set_margin_bottom(1);
 
-            let column = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            let column = gtk::Box::new(gtk::Orientation::Vertical, 3);
 
-            // Meta line: who (only when starting a run), time, and delivery state.
-            let meta = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            meta.add_css_class("lantern-meta");
-            if !same_run {
+            // Sender caption only when an incoming turn starts; side + accent
+            // already identifies our own outgoing messages without clutter.
+            if !outgoing && !same_run {
                 let who = gtk::Label::new(Some(sender));
                 who.add_css_class("caption-heading");
-                meta.append(&who);
+                who.add_css_class("dim-label");
+                who.add_css_class("lantern-meta");
+                who.set_halign(gtk::Align::Start);
+                who.set_margin_start(4);
+                column.append(&who);
             }
-            let when = gtk::Label::new(Some(&fmt_time(ts)));
-            when.add_css_class("dim-label");
-            meta.append(&when);
-            let tick_lbl = delivery.map(|d| {
-                let (txt, tip) = match d {
-                    2 => ("✓✓ opened", "Opened"),
-                    1 => ("✓✓", "Delivered"),
-                    _ => ("✓", "Sending…"),
-                };
-                let tick = gtk::Label::new(Some(txt));
-                tick.add_css_class("dim-label");
-                tick.set_tooltip_text(Some(tip));
-                meta.append(&tick);
-                tick
-            });
 
             if let Some((q_who, q_text)) = quote {
                 let qbox = gtk::Box::new(gtk::Orientation::Vertical, 1);
                 qbox.add_css_class("lantern-quote");
+                qbox.set_halign(if outgoing {
+                    gtk::Align::End
+                } else {
+                    gtk::Align::Start
+                });
                 let qw = gtk::Label::new(Some(q_who));
                 qw.add_css_class("caption-heading");
                 qw.set_halign(gtk::Align::Start);
@@ -927,46 +956,90 @@ fn build_ui(
                 "lantern-bubble-in"
             });
 
-            let spacer = || {
-                let s = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-                s.set_size_request(30, 1);
-                s
+            // Footer meta (time + delivery ticks) tucked neatly below the bubble.
+            let meta = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+            meta.add_css_class("lantern-meta");
+            meta.set_margin_start(4);
+            meta.set_margin_end(4);
+            let when = gtk::Label::new(Some(&fmt_time(ts)));
+            when.add_css_class("dim-label");
+            meta.append(&when);
+            let tick_lbl = delivery.map(|d| {
+                let (txt, tip) = match d {
+                    2 => ("✓✓ opened", "Opened"),
+                    1 => ("✓✓", "Delivered"),
+                    _ => ("✓", "Sending…"),
+                };
+                let tick = gtk::Label::new(Some(txt));
+                tick.add_css_class("dim-label");
+                tick.set_tooltip_text(Some(tip));
+                meta.append(&tick);
+                tick
+            });
+
+            let gutter = || {
+                let g = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                g.set_size_request(72, 1);
+                g.set_hexpand(true);
+                g
             };
 
             if outgoing {
                 meta.set_halign(gtk::Align::End);
                 body.set_halign(gtk::Align::End);
                 column.set_halign(gtk::Align::End);
-                column.append(&meta);
                 column.append(body);
-                row.set_halign(gtk::Align::End);
+                column.append(&meta);
+                row.append(&gutter());
                 row.append(&column);
-                if same_run {
-                    row.append(&spacer());
-                } else {
-                    row.append(&avatar(sender, key, 30));
-                }
             } else {
+                let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                spacer.set_size_request(28, 1);
                 meta.set_halign(gtk::Align::Start);
                 body.set_halign(gtk::Align::Start);
                 column.set_halign(gtk::Align::Start);
-                column.append(&meta);
                 column.append(body);
-                row.set_halign(gtk::Align::Start);
+                column.append(&meta);
                 if same_run {
-                    row.append(&spacer());
+                    row.append(&spacer);
                 } else {
-                    row.append(&avatar(sender, key, 30));
+                    row.append(&avatar(sender, key, 28));
                 }
                 row.append(&column);
+                row.append(&gutter());
             }
 
-            msg_box.append(&row);
-
-            if outgoing {
-                pin_to_bottom();
-            }
-            tick_lbl
+            let top_weak = if animate {
+                row.add_css_class("lantern-row-enter");
+                let revealer = gtk::Revealer::builder()
+                    .transition_type(gtk::RevealerTransitionType::SlideUp)
+                    .transition_duration(500)
+                    .reveal_child(false)
+                    .build();
+                revealer.set_child(Some(&row));
+                msg_box.append(&revealer);
+                if outgoing {
+                    stick.set(true);
+                }
+                let w = revealer.upcast_ref::<gtk::Widget>().downgrade();
+                let rev = revealer.clone();
+                let row_anim = row.clone();
+                glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(16),
+                    move || {
+                        rev.set_reveal_child(true);
+                        row_anim.remove_css_class("lantern-row-enter");
+                    },
+                );
+                w
+            } else {
+                msg_box.append(&row);
+                if outgoing {
+                    pin_to_bottom();
+                }
+                row.upcast_ref::<gtk::Widget>().downgrade()
+            };
+            (tick_lbl, top_weak)
         }
     };
 
@@ -983,13 +1056,17 @@ fn build_ui(
               delivery: Option<u8>,
               text: &str,
               mid: Option<lantern_core::Uuid>,
-              quote: Option<(&str, &str)>|
+              quote: Option<(&str, &str)>,
+              animate: bool|
               -> Option<gtk::Label> {
             let lbl = gtk::Label::new(Some(text));
             lbl.set_wrap(true);
+            lbl.set_wrap_mode(gtk::pango::WrapMode::WordChar);
             lbl.set_selectable(true);
             lbl.set_xalign(0.0);
-            lbl.set_max_width_chars(46);
+            lbl.set_max_width_chars(44);
+            let row_slot: Rc<RefCell<Option<glib::WeakRef<gtk::Widget>>>> =
+                Rc::new(RefCell::new(None));
             if let Some(mid) = mid {
                 let group = gio::SimpleActionGroup::new();
                 let reply = gio::SimpleAction::new("reply", None);
@@ -1005,9 +1082,9 @@ fn build_ui(
                 let backend = Rc::clone(&backend);
                 let state = Rc::clone(&state);
                 let flash = flash.clone();
-                let weak = lbl.downgrade();
+                let row_slot_del = Rc::clone(&row_slot);
                 delete.connect_activate(move |_, _| {
-                    if let Some(row) = weak.upgrade().and_then(|l| l.parent()).and_then(|c| c.parent()) {
+                    if let Some(row) = row_slot_del.borrow().as_ref().and_then(|w| w.upgrade()) {
                         if let Some(list) = row.parent().and_then(|p| p.downcast::<gtk::Box>().ok()) {
                             list.remove(&row);
                         }
@@ -1032,7 +1109,7 @@ fn build_ui(
                 menu.append(Some("Delete from This Machine"), Some("msg.delete"));
                 lbl.set_extra_menu(Some(&menu));
             }
-            let tick = append_row(
+            let (tick, top_weak) = append_row(
                 outgoing,
                 sender,
                 key,
@@ -1040,7 +1117,9 @@ fn build_ui(
                 delivery,
                 quote,
                 lbl.upcast_ref::<gtk::Widget>(),
+                animate,
             );
+            *row_slot.borrow_mut() = Some(top_weak);
             if let (Some(mid), Some(tick_lbl)) = (mid, tick.as_ref()) {
                 let mut st = state.borrow_mut();
                 if let Some(ack) = st.early_acks.remove(&mid) {
@@ -1059,7 +1138,12 @@ fn build_ui(
     let append_sealed = {
         let append_row = append_row.clone();
         let backend = Rc::clone(&backend);
-        move |sender: &str, key: &str, ts: u64, mid: lantern_core::Uuid, peer: [u8; 32]| {
+        move |sender: &str,
+              key: &str,
+              ts: u64,
+              mid: lantern_core::Uuid,
+              peer: [u8; 32],
+              animate: bool| {
             let btn = gtk::Button::with_label("🔒 Sealed message — click to open");
             btn.add_css_class("flat");
             let backend = Rc::clone(&backend);
@@ -1080,7 +1164,16 @@ fn build_ui(
                 b.set_label(&text);
                 b.set_sensitive(false);
             });
-            append_row(false, sender, key, ts, None, None, btn.upcast_ref::<gtk::Widget>());
+            append_row(
+                false,
+                sender,
+                key,
+                ts,
+                None,
+                None,
+                btn.upcast_ref::<gtk::Widget>(),
+                animate,
+            );
         }
     };
 
@@ -1089,7 +1182,7 @@ fn build_ui(
     // rendering.
     let append_picture = {
         let append_row = append_row.clone();
-        move |outgoing: bool, sender: &str, key: &str, ts: u64, path: &std::path::Path| {
+        move |outgoing: bool, sender: &str, key: &str, ts: u64, path: &std::path::Path, animate: bool| {
             let pic = gtk::Picture::for_filename(path);
             pic.set_can_shrink(true);
             pic.set_height_request(220);
@@ -1099,7 +1192,16 @@ fn build_ui(
                 let _ = gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>);
             });
             pic.add_controller(click);
-            append_row(outgoing, sender, key, ts, None, None, pic.upcast_ref::<gtk::Widget>());
+            append_row(
+                outgoing,
+                sender,
+                key,
+                ts,
+                None,
+                None,
+                pic.upcast_ref::<gtk::Widget>(),
+                animate,
+            );
         }
     };
 
@@ -1113,7 +1215,8 @@ fn build_ui(
               xid: &str,
               name: &str,
               size: u64,
-              status: &str| {
+              status: &str,
+              animate: bool| {
             let card = gtk::Box::new(gtk::Orientation::Horizontal, 10);
             card.add_css_class("lantern-filecard");
             let icon = gtk::Image::from_icon_name("document-send-symbolic");
@@ -1147,6 +1250,7 @@ fn build_ui(
                 None,
                 None,
                 card.upcast_ref::<gtk::Widget>(),
+                animate,
             );
         }
     };
@@ -1516,9 +1620,10 @@ fn build_ui(
                             &m.text,
                             Some(m.mid),
                             quote_ref,
+                            false,
                         );
                     } else if m.sealed {
-                        append_sealed(peer_name, &peer_hex, m.ts, m.mid, peer_id);
+                        append_sealed(peer_name, &peer_hex, m.ts, m.mid, peer_id, false);
                     } else {
                         append_text(
                             false,
@@ -1529,6 +1634,7 @@ fn build_ui(
                             &m.text,
                             Some(m.mid),
                             quote_ref,
+                            false,
                         );
                     }
                 }
@@ -1678,6 +1784,7 @@ fn build_ui(
                 &if sealed { format!("🔒 {text}") } else { text.clone() },
                 None,
                 reply.as_ref().map(|(_, who, ex)| (who.as_str(), ex.as_str())),
+                true,
             );
             pin_to_bottom();
             let core = Arc::clone(&backend.core);
@@ -1782,10 +1889,10 @@ fn build_ui(
                     Ok(Ok(xid)) => {
                         let now = glib::real_time() as u64 / 1000;
                         append_file(
-                            true, &my_name, "me-self", now, &xid, &name, size, "sending…",
+                            true, &my_name, "me-self", now, &xid, &name, size, "sending…", true,
                         );
                         if is_image(&path_ui) {
-                            append_picture(true, &my_name, "me-self", now, &path_ui);
+                            append_picture(true, &my_name, "me-self", now, &path_ui, true);
                         }
                         pin_to_bottom();
                     }
@@ -2539,7 +2646,7 @@ fn build_ui(
                                 core.mark_read(&peer);
                             });
                             if sealed {
-                                append_sealed(&peer_name, &hex::encode(peer), ts, mid, peer);
+                                append_sealed(&peer_name, &hex::encode(peer), ts, mid, peer, true);
                             } else {
                                 append_text(
                                     false,
@@ -2550,6 +2657,7 @@ fn build_ui(
                                     &text,
                                     Some(mid),
                                     quote_owned.as_ref().map(|(w, b)| (w.as_str(), b.as_str())),
+                                    true,
                                 );
                             }
                         } else {
@@ -2609,6 +2717,7 @@ fn build_ui(
                                 &name,
                                 size,
                                 "receiving…",
+                                true,
                             );
                         } else {
                             *state.borrow_mut().unread.entry(peer).or_insert(0) += 1;
@@ -2625,7 +2734,7 @@ fn build_ui(
                                 .map(|p| p.name.clone())
                                 .unwrap_or_else(|| "them".into());
                             let now = glib::real_time() as u64 / 1000;
-                            append_picture(false, &who, &hex::encode(peer), now, &path);
+                            append_picture(false, &who, &hex::encode(peer), now, &path, true);
                         }
                         // Report where it actually went, rather than a
                         // literal that goes stale the moment the download
@@ -2670,7 +2779,17 @@ fn build_ui(
                     CoreEvent::LinkChanged { status, detail } => show_link(status, detail),
                     CoreEvent::TrustWarning { detail, .. } => {
                         let now = glib::real_time() as u64 / 1000;
-                        append_text(false, "⚠ Trust warning", "warn", now, None, &detail, None, None);
+                        append_text(
+                            false,
+                            "⚠ Trust warning",
+                            "warn",
+                            now,
+                            None,
+                            &detail,
+                            None,
+                            None,
+                            true,
+                        );
                     }
                     _ => {}
                 }
